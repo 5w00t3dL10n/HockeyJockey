@@ -155,7 +155,14 @@ export function App() {
   }, []);
 
   useEffect(() => {
-    const unsubscribe = audioController.subscribe(setAudioState);
+    let lastAudioError: string | null = audioController.getState().error;
+    const unsubscribe = audioController.subscribe((nextState) => {
+      setAudioState(nextState);
+      if (nextState.error && nextState.error !== lastAudioError) {
+        setBannerMessage(nextState.error);
+      }
+      lastAudioError = nextState.error;
+    });
     const unsubscribeAuth = subscribeSpotifyAuth((auth) => {
       if (auth) {
         setIsSpotifyAuthenticated(true);

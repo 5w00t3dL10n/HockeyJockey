@@ -832,6 +832,11 @@ export class SpotifyPlayerService {
             play,
           }),
         });
+        if (transferRes.ok) {
+          await new Promise((resolve) => {
+            setTimeout(resolve, 250);
+          });
+        }
         return transferRes.ok;
       } catch {
         return false;
@@ -856,11 +861,16 @@ export class SpotifyPlayerService {
       }
 
       if (response.status === 404 && this.targetOptions.targetMode !== 'sdk') {
-        const discovered = await this.discoverConnectDevice(
-          effectiveClientId,
-          this.targetOptions,
-          [deadDeviceId],
-        );
+        const discovered =
+          (await this.discoverConnectDevice(
+            effectiveClientId,
+            this.targetOptions,
+            [deadDeviceId],
+          )) ??
+          (await this.discoverConnectDevice(
+            effectiveClientId,
+            this.targetOptions,
+          ));
         if (discovered) {
           response = await sendPlayRequest(token, discovered.id);
           if (response.status === 404) {
@@ -889,7 +899,7 @@ export class SpotifyPlayerService {
       if (response.status === 404 || response.status === 401) {
         this.invalidateDevice();
       }
-      let detail = `HTTP ${response.status}`;
+      let detail = response.statusText || 'Okänt fel';
       try {
         const errJson = (await response.json()) as {
           error?: { message?: string };
@@ -900,7 +910,9 @@ export class SpotifyPlayerService {
       } catch {
         // Ignore body parse failure
       }
-      throw new Error(`Spotify uppspelning misslyckades: ${detail}`);
+      throw new Error(
+        `Spotify uppspelning misslyckades (HTTP ${response.status}): ${detail}`,
+      );
     }
   }
 

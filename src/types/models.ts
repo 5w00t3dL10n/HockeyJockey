@@ -140,6 +140,7 @@ export interface AppSettings {
   crossfadeEnabled: boolean; // Mjuk Fade Out / Fade In vid byte från pågående låt
   crossfadeDurationMs: number; // Tid per riktning i ms (default 350)
   awayGoalSilence: boolean;
+  autoDuckOnScript: boolean;
   ttsEnabled: boolean;
   ttsEngine: TtsEngineType;
   ttsVoiceId: PiperVoiceId;
@@ -195,6 +196,7 @@ export interface MatchProfile {
       | 'crossfadeEnabled'
       | 'crossfadeDurationMs'
       | 'awayGoalSilence'
+      | 'autoDuckOnScript'
       | 'ttsEnabled'
       | 'ttsEngine'
       | 'ttsVoiceId'

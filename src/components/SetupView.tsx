@@ -3960,6 +3960,45 @@ export function SetupView({
                 </div>
               </div>
 
+              {/* Auto Duck on Script Setting */}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-3.5 flex flex-wrap items-center justify-between gap-3">
+                <div className="space-y-0.5">
+                  <div className="text-sm font-bold text-white">
+                    Ducka musiken automatiskt när talmanus visas
+                  </div>
+                  <p className="text-xs text-slate-400">
+                    {settings.autoDuckOnScript
+                      ? 'På: Musiken duckas automatiskt så fort talmanus öppnas (Mål Hemma/Borta & Utvisning Hemma/Borta).'
+                      : 'Av: Musiken fortsätter på full volym tills du trycker på DUCKA & PRATA.'}
+                  </p>
+                </div>
+
+                <button
+                  type="button"
+                  role="switch"
+                  aria-checked={settings.autoDuckOnScript}
+                  aria-label="Ducka musiken automatiskt när talmanus visas"
+                  onClick={() =>
+                    updateSettings({
+                      autoDuckOnScript: !settings.autoDuckOnScript,
+                    })
+                  }
+                  className={`relative inline-flex h-7 w-12 shrink-0 items-center rounded-full border transition-colors cursor-pointer ${
+                    settings.autoDuckOnScript
+                      ? 'border-emerald-400/50 bg-emerald-600'
+                      : 'border-slate-600 bg-slate-700'
+                  }`}
+                >
+                  <span
+                    className={`inline-block h-5 w-5 transform rounded-full bg-white transition-transform ${
+                      settings.autoDuckOnScript
+                        ? 'translate-x-6'
+                        : 'translate-x-1'
+                    }`}
+                  />
+                </button>
+              </div>
+
               {/* Track Transition Fade Out / Fade In Setting */}
               <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-3.5 space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-3">

@@ -5868,6 +5868,68 @@ try {
             raise AssertionError(f"SetupView.tsx missing required Spotify Device Selector token: {token!r}")
 
 
+def check_auto_duck_on_script_wiring() -> None:
+    """30. Verify DEFAULT_SETTINGS.autoDuckOnScript, MatchProfile/JSON round-trip, and Goal/Penalty/SetupView wiring."""
+    script = """
+import { DEFAULT_SETTINGS, DEFAULT_MATCH_PROFILES } from './src/data/defaults.ts';
+import { useAppStore } from './src/store/useAppStore.ts';
+
+useAppStore.getState().resetToDefaults();
+const initialDefault = useAppStore.getState().settings.autoDuckOnScript;
+
+useAppStore.getState().updateSettings({ autoDuckOnScript: true });
+const savedProfileId = useAppStore.getState().saveCurrentAsMatchProfile('Oracle AutoDuck');
+const savedProfile = useAppStore.getState().matchProfiles.find((p) => p.id === savedProfileId);
+
+useAppStore.getState().updateSettings({ autoDuckOnScript: false });
+useAppStore.getState().activateMatchProfile(savedProfileId);
+const afterActivate = useAppStore.getState().settings.autoDuckOnScript;
+
+const exportedJson = useAppStore.getState().exportConfigJson();
+useAppStore.getState().resetToDefaults();
+const imported = useAppStore.getState().importConfigJson(exportedJson);
+const afterImport = useAppStore.getState().settings.autoDuckOnScript;
+
+console.log(JSON.stringify({
+  defaultSetting: DEFAULT_SETTINGS.autoDuckOnScript,
+  defaultProfileFlags: DEFAULT_MATCH_PROFILES.map((p) => p.settings.autoDuckOnScript),
+  initialDefault,
+  savedProfileFlag: savedProfile?.settings.autoDuckOnScript,
+  afterActivate,
+  importedFlag: imported.settings.autoDuckOnScript,
+  afterImport,
+}));
+"""
+    res = run_ts_script(script)
+    if res["defaultSetting"] is not False or res["initialDefault"] is not False:
+        raise AssertionError(f"Expected DEFAULT_SETTINGS.autoDuckOnScript === false, got {res!r}")
+    if not res["defaultProfileFlags"] or any(flag is not False for flag in res["defaultProfileFlags"]):
+        raise AssertionError(f"Expected all DEFAULT_MATCH_PROFILES autoDuckOnScript === false, got {res['defaultProfileFlags']!r}")
+    if res["savedProfileFlag"] is not True or res["afterActivate"] is not True:
+        raise AssertionError(f"MatchProfile round-trip failed for autoDuckOnScript: {res!r}")
+    if res["importedFlag"] is not True or res["afterImport"] is not True:
+        raise AssertionError(f"JSON round-trip failed for autoDuckOnScript: {res!r}")
+
+    goal_src = (PROJECT_ROOT / "src" / "components" / "GoalFlowModal.tsx").read_text(encoding="utf-8")
+    for token in ("settings.autoDuckOnScript", "onDuckAudio", "DUCKA &amp; PRATA"):
+        if token not in goal_src:
+            raise AssertionError(f"GoalFlowModal.tsx missing required autoDuckOnScript token: {token!r}")
+
+    penalty_src = (PROJECT_ROOT / "src" / "components" / "PenaltyFlowModal.tsx").read_text(encoding="utf-8")
+    for token in ("settings.autoDuckOnScript", "onDuckAudio", "DUCKA &amp; PRATA"):
+        if token not in penalty_src:
+            raise AssertionError(f"PenaltyFlowModal.tsx missing required autoDuckOnScript token: {token!r}")
+
+    setup_src = (PROJECT_ROOT / "src" / "components" / "SetupView.tsx").read_text(encoding="utf-8")
+    for token in (
+        "autoDuckOnScript",
+        "Ducka musiken automatiskt när talmanus visas",
+        "DUCKA & PRATA",
+    ):
+        if token not in setup_src:
+            raise AssertionError(f"SetupView.tsx missing required autoDuckOnScript token: {token!r}")
+
+
 def main() -> int:
     checks = [
         ("1. Production build & dist/ artifacts", check_production_build),
@@ -5899,6 +5961,7 @@ def main() -> int:
         ("27. TtsService Arena prosody formatting, VITS POST params & DSP option forwarding", check_tts_service_prosody_and_dsp_coordination),
         ("28. Arena Speaker DSP/prosody/Alma schema/profile/JSON round-trip & static UI/Vite wiring", check_tts_dsp_prosody_roundtrip_and_static_wiring),
         ("29. Spotify Device Selector (DEFAULT_SETTINGS, JSON round-trip, Connect-only connect(), SetupView UI)", check_spotify_device_selector_connect),
+        ("30. autoDuckOnScript (DEFAULT_SETTINGS, MatchProfile, JSON round-trip, Goal/Penalty/SetupView wiring)", check_auto_duck_on_script_wiring),
     ]
 
     for label, fn in checks:

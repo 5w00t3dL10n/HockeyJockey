@@ -1082,6 +1082,7 @@ export const useAppStore = create<AppStoreState>()(
             crossfadeEnabled: state.settings.crossfadeEnabled,
             crossfadeDurationMs: state.settings.crossfadeDurationMs,
             awayGoalSilence: state.settings.awayGoalSilence,
+            autoDuckOnScript: state.settings.autoDuckOnScript,
             ttsEnabled: state.settings.ttsEnabled,
             ttsEngine: state.settings.ttsEngine,
             ttsVoiceId: state.settings.ttsVoiceId,
@@ -1167,6 +1168,10 @@ export const useAppStore = create<AppStoreState>()(
             typeof profile.settings?.awayGoalSilence === 'boolean'
               ? profile.settings.awayGoalSilence
               : state.settings.awayGoalSilence,
+          autoDuckOnScript:
+            typeof profile.settings?.autoDuckOnScript === 'boolean'
+              ? profile.settings.autoDuckOnScript
+              : state.settings.autoDuckOnScript,
           ttsEnabled:
             typeof profile.settings?.ttsEnabled === 'boolean'
               ? profile.settings.ttsEnabled

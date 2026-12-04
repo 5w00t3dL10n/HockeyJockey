@@ -135,11 +135,8 @@ export const GoalFlowModal = forwardRef<
   const shouldDuckOnScript =
     isMusicPlaying || team.id === 'home' || !settings.awayGoalSilence;
 
-  const enterScriptStep = (shouldDuck: boolean) => {
+  const enterScriptStep = () => {
     setStep('script');
-    if (shouldDuck) {
-      onDuckAudio();
-    }
   };
 
   const handleSavePlayerName = (rawNumber: string, rawName: string) => {
@@ -196,7 +193,7 @@ export const GoalFlowModal = forwardRef<
     if (step === 'assist2') {
       setAssist2Number(jerseyNumber);
       setCurrentInput('');
-      enterScriptStep(shouldDuckOnScript);
+      enterScriptStep();
     }
   };
 
@@ -216,7 +213,7 @@ export const GoalFlowModal = forwardRef<
     if (step === 'assist1') {
       if (!currentInput) {
         setInlinePlayerName('');
-        enterScriptStep(shouldDuckOnScript);
+        enterScriptStep();
         return;
       }
       commitPendingInlineName(currentInput);
@@ -234,7 +231,7 @@ export const GoalFlowModal = forwardRef<
       }
       setCurrentInput('');
       setInlinePlayerName('');
-      enterScriptStep(shouldDuckOnScript);
+      enterScriptStep();
     }
   };
 
@@ -249,7 +246,7 @@ export const GoalFlowModal = forwardRef<
       setInlinePlayerName('');
       setAssist1Number('');
       setAssist2Number('');
-      enterScriptStep(shouldDuckOnScript);
+      enterScriptStep();
       return;
     }
 
@@ -263,7 +260,7 @@ export const GoalFlowModal = forwardRef<
       setAssist2Number('');
       setCurrentInput('');
       setInlinePlayerName('');
-      enterScriptStep(shouldDuckOnScript);
+      enterScriptStep();
       return;
     }
 
@@ -274,7 +271,7 @@ export const GoalFlowModal = forwardRef<
       }
       setCurrentInput('');
       setInlinePlayerName('');
-      enterScriptStep(shouldDuckOnScript);
+      enterScriptStep();
     }
   };
 
@@ -294,7 +291,7 @@ export const GoalFlowModal = forwardRef<
     }
     setCurrentInput('');
     setInlinePlayerName('');
-    enterScriptStep(shouldDuckOnScript);
+    enterScriptStep();
   };
 
   const keyboardHandlersRef = useRef({
@@ -350,6 +347,20 @@ export const GoalFlowModal = forwardRef<
           roster: effectiveRoster,
         })
       : '';
+
+  const autoDuckForStepRef = useRef(false);
+  useEffect(() => {
+    if (step !== 'script') {
+      autoDuckForStepRef.current = false;
+      return;
+    }
+    if (!autoDuckForStepRef.current) {
+      autoDuckForStepRef.current = true;
+      if (settings.autoDuckOnScript && shouldDuckOnScript) {
+        onDuckAudio();
+      }
+    }
+  }, [step, settings.autoDuckOnScript, shouldDuckOnScript, onDuckAudio]);
 
   const autoReadForStepRef = useRef(false);
   useEffect(() => {

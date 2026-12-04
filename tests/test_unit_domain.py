@@ -4097,6 +4097,50 @@ console.log(JSON.stringify({
             {"mode": "connect", "id": "dev-arena-01", "name": "Arena Booth PC"},
         )
 
+    def test_35_auto_duck_on_script_sanitize(self) -> None:
+        """Verify backwards-compatible autoDuckOnScript sanitization in sanitizeSettings and sanitizeMatchProfile."""
+        script = """
+import {
+  sanitizeMatchConfig,
+  sanitizeMatchProfile,
+} from './src/utils/domain.ts';
+
+const legacyCfg = sanitizeMatchConfig({ settings: { masterVolume: 0.8 } });
+const invalidCfg = sanitizeMatchConfig({ settings: { autoDuckOnScript: 'yes' } });
+const trueCfg = sanitizeMatchConfig({ settings: { autoDuckOnScript: true } });
+const falseCfg = sanitizeMatchConfig({ settings: { autoDuckOnScript: false } });
+
+const legacyProf = sanitizeMatchProfile({ id: 'p1', name: 'Legacy', settings: {} }, 0);
+const invalidProf = sanitizeMatchProfile({ id: 'p2', name: 'Invalid', settings: { autoDuckOnScript: 1 } }, 1);
+const trueProf = sanitizeMatchProfile({ id: 'p3', name: 'True', settings: { autoDuckOnScript: true } }, 2);
+const falseProf = sanitizeMatchProfile({ id: 'p4', name: 'False', settings: { autoDuckOnScript: false } }, 3);
+
+console.log(JSON.stringify({
+  cfg: {
+    legacy: legacyCfg.settings.autoDuckOnScript,
+    invalid: invalidCfg.settings.autoDuckOnScript,
+    trueVal: trueCfg.settings.autoDuckOnScript,
+    falseVal: falseCfg.settings.autoDuckOnScript,
+  },
+  prof: {
+    legacyHasKey: 'autoDuckOnScript' in (legacyProf?.settings ?? {}),
+    invalidHasKey: 'autoDuckOnScript' in (invalidProf?.settings ?? {}),
+    trueVal: trueProf?.settings.autoDuckOnScript,
+    falseVal: falseProf?.settings.autoDuckOnScript,
+  },
+}));
+"""
+        res = run_ts_script(script)
+        self.assertFalse(res["cfg"]["legacy"])
+        self.assertFalse(res["cfg"]["invalid"])
+        self.assertIs(res["cfg"]["trueVal"], True)
+        self.assertIs(res["cfg"]["falseVal"], False)
+
+        self.assertFalse(res["prof"]["legacyHasKey"])
+        self.assertFalse(res["prof"]["invalidHasKey"])
+        self.assertIs(res["prof"]["trueVal"], True)
+        self.assertIs(res["prof"]["falseVal"], False)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

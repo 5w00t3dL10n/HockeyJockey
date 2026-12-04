@@ -10,6 +10,7 @@ import {
   ArrowLeft,
   Delete,
   Loader2,
+  Mic,
   Square,
   Users,
   Volume2,
@@ -200,7 +201,6 @@ export const PenaltyFlowModal = forwardRef<
   const handleSelectPenalty = (penalty: PenaltyDefinition) => {
     setSelectedPenalty(penalty);
     setStep('script');
-    onDuckAudio();
   };
 
   const keyboardHandlersRef = useRef({
@@ -238,6 +238,20 @@ export const PenaltyFlowModal = forwardRef<
         roster: effectiveRoster,
       })
     : '';
+
+  const autoDuckForStepRef = useRef(false);
+  useEffect(() => {
+    if (step !== 'script') {
+      autoDuckForStepRef.current = false;
+      return;
+    }
+    if (!autoDuckForStepRef.current) {
+      autoDuckForStepRef.current = true;
+      if (settings.autoDuckOnScript) {
+        onDuckAudio();
+      }
+    }
+  }, [step, settings.autoDuckOnScript, onDuckAudio]);
 
   const autoReadForStepRef = useRef(false);
   useEffect(() => {
@@ -601,11 +615,20 @@ export const PenaltyFlowModal = forwardRef<
                 />
               )}
 
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3.5">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3.5">
+                <button
+                  type="button"
+                  onClick={onDuckAudio}
+                  className="inline-flex min-h-[72px] items-center justify-center gap-2 rounded-2xl border border-amber-400/50 bg-amber-500/20 px-4 py-3 text-base font-extrabold text-amber-200 hover:bg-amber-500/35 transition-colors cursor-pointer"
+                >
+                  <Mic className="h-5 w-5" />
+                  DUCKA &amp; PRATA
+                </button>
+
                 <button
                   type="button"
                   onClick={onRestoreAudio}
-                  className="inline-flex min-h-[72px] items-center justify-center gap-2 rounded-2xl border border-amber-400/50 bg-amber-600/20 px-5 py-3 text-base font-extrabold text-amber-200 hover:bg-amber-600/35 transition-colors cursor-pointer"
+                  className="inline-flex min-h-[72px] items-center justify-center gap-2 rounded-2xl border border-slate-600 bg-slate-800 px-4 py-3 text-base font-extrabold text-slate-100 hover:bg-slate-700 transition-colors cursor-pointer"
                 >
                   <Volume2 className="h-5 w-5" />
                   HÖJ MUSIKEN

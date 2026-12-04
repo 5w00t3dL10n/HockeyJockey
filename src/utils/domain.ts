@@ -2137,6 +2137,10 @@ function sanitizeSettings(
     typeof fallback.awayGoalSilence === 'boolean'
       ? fallback.awayGoalSilence
       : DEFAULT_SETTINGS.awayGoalSilence;
+  const fallbackAutoDuckOnScript =
+    typeof fallback.autoDuckOnScript === 'boolean'
+      ? fallback.autoDuckOnScript
+      : DEFAULT_SETTINGS.autoDuckOnScript;
   const fallbackCrossfadeEnabled =
     typeof fallback.crossfadeEnabled === 'boolean'
       ? fallback.crossfadeEnabled
@@ -2231,6 +2235,7 @@ function sanitizeSettings(
       crossfadeEnabled: fallbackCrossfadeEnabled,
       crossfadeDurationMs: fallbackCrossfadeDurationMs,
       awayGoalSilence: fallbackAwayGoalSilence,
+      autoDuckOnScript: fallbackAutoDuckOnScript,
       ttsEnabled: fallbackTtsEnabled,
       ttsEngine: fallbackTtsEngine,
       ttsVoiceId: fallbackTtsVoiceId,
@@ -2333,6 +2338,10 @@ function sanitizeSettings(
       typeof rawSettings.awayGoalSilence === 'boolean'
         ? rawSettings.awayGoalSilence
         : fallbackAwayGoalSilence,
+    autoDuckOnScript:
+      typeof rawSettings.autoDuckOnScript === 'boolean'
+        ? rawSettings.autoDuckOnScript
+        : fallbackAutoDuckOnScript,
     ttsEnabled:
       typeof rawSettings.ttsEnabled === 'boolean'
         ? rawSettings.ttsEnabled
@@ -2572,6 +2581,10 @@ export function sanitizeMatchProfile(
 
     if (typeof rawSettings.awayGoalSilence === 'boolean') {
       sanitizedSettings.awayGoalSilence = rawSettings.awayGoalSilence;
+    }
+
+    if (typeof rawSettings.autoDuckOnScript === 'boolean') {
+      sanitizedSettings.autoDuckOnScript = rawSettings.autoDuckOnScript;
     }
 
     if (typeof rawSettings.ttsEnabled === 'boolean') {

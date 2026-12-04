@@ -646,15 +646,14 @@ export class AudioController {
         }
       }
 
-      await this.applyTransportVolume(initialPlayVolume);
-      if (requestSeq !== this.playRequestSeq) {
-        return;
-      }
-
       const canUseSpotify = this.adapter.isReady();
       if (canUseSpotify) {
         try {
           await this.adapter.playTrack(trackUri, safePosition);
+          if (requestSeq !== this.playRequestSeq) {
+            return;
+          }
+          await this.applyTransportVolume(initialPlayVolume);
           if (requestSeq !== this.playRequestSeq) {
             return;
           }

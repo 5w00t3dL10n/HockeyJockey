@@ -1,6 +1,6 @@
 {
   "project": "HockeyJockey",
-  "timestamp": "2026-12-04T15:41:49.744727+00:00",
+  "timestamp": "2026-12-04T15:57:45.758679+00:00",
   "required_tools": "git,node,npm,python,gh",
   "domain_guard": {
     "status": "ok",
@@ -17,22 +17,22 @@
   "stages": {
     "STAGE_0_DOMAIN_GUARD": {
       "status": "PASS",
-      "duration": 0.15,
+      "duration": 0.12,
       "error": null
     },
     "STAGE_0_PROBE": {
       "status": "PASS",
-      "duration": 0.1,
+      "duration": 0.08,
       "error": null
     },
     "STAGE_1_STATIC": {
       "status": "PASS",
-      "duration": 9.67,
+      "duration": 7.97,
       "error": null
     },
     "STAGE_2_NATIVE_UNIT": {
       "status": "PASS",
-      "duration": 16.5,
+      "duration": 13.16,
       "error": null
     },
     "STAGE_3_HEADLESS": {
@@ -42,11 +42,11 @@
     },
     "STAGE_4_ORACLE": {
       "status": "PASS",
-      "duration": 41.6,
+      "duration": 37.11,
       "error": null
     }
   },
   "overall_status": "VERIFIED",
   "exit_code": 0,
-  "duration_seconds": 68.02
+  "duration_seconds": 58.44
 }

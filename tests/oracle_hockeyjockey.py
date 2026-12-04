@@ -1653,8 +1653,8 @@ try {
     pause_requests = [
         e for e in fetch_log if e["url"].startswith("https://api.spotify.com/v1/me/player/pause") and e["method"] == "PUT"
     ]
-    if len(pause_requests) != 1 or pause_requests[0]["url"] != "https://api.spotify.com/v1/me/player/pause?device_id=linux-desktop-dev-1":
-        raise AssertionError(f"Expected 1 PUT /v1/me/player/pause for Linux Desktop, got {pause_requests!r}")
+    if len(pause_requests) != 1 or pause_requests[0]["url"] != "https://api.spotify.com/v1/me/player/pause?device_id=inactive-mobile-2":
+        raise AssertionError(f"Expected 1 PUT /v1/me/player/pause for recovered Mobile Phone, got {pause_requests!r}")
 
     if res["volumeCallsImmediate"] != 1:
         raise AssertionError(
@@ -1663,8 +1663,8 @@ try {
 
     vol_calls = res["volumeCallsAfterTimer"]
     expected_vol_urls = [
-        "https://api.spotify.com/v1/me/player/volume?volume_percent=80&device_id=linux-desktop-dev-1",
-        "https://api.spotify.com/v1/me/player/volume?volume_percent=20&device_id=linux-desktop-dev-1",
+        "https://api.spotify.com/v1/me/player/volume?volume_percent=80&device_id=inactive-mobile-2",
+        "https://api.spotify.com/v1/me/player/volume?volume_percent=20&device_id=inactive-mobile-2",
     ]
     actual_vol_urls = [e["url"] for e in vol_calls]
     if actual_vol_urls != expected_vol_urls:
@@ -3866,8 +3866,8 @@ try {
     sp_play_idx = sp_silence_play_indices[0]
     sp_vols_before = [e["volume"] for e in ev_sp_silence[:sp_play_idx] if e["kind"] == "spotify:setVolume"]
     sp_vols_after = [e["volume"] for e in ev_sp_silence[sp_play_idx + 1 :] if e["kind"] == "spotify:setVolume"]
-    if sp_vols_before != [1.0] or sp_vols_after != [] or abs(ev_sp_silence[sp_play_idx]["volumeAtCall"] - 1.0) > 1e-6:
-        raise AssertionError(f"Spotify start from silence must apply 1.0 immediately without fade: {ev_sp_silence!r}")
+    if sp_vols_before != [] or sp_vols_after != [1.0]:
+        raise AssertionError(f"Spotify start from silence must apply 1.0 immediately after playTrack without fade: {ev_sp_silence!r}")
     if not res["stateAfterSpotify1"]["isPlaying"] or abs(res["stateAfterSpotify1"]["volume"] - 1.0) > 1e-6:
         raise AssertionError(f"Unexpected state after Spotify start from silence: {res['stateAfterSpotify1']!r}")
 
@@ -3907,7 +3907,9 @@ try {
     sp_sp_fade_out = [e["volume"] for e in ev_sp_sp[:sp_sp_play_idx] if e["kind"] == "spotify:setVolume"]
     sp_sp_fade_in = [e["volume"] for e in ev_sp_sp[sp_sp_play_idx + 1 :] if e["kind"] == "spotify:setVolume"]
     _assert_fade_out_to_zero(sp_sp_fade_out, 1.0, "Spotify->Spotify fade-out")
-    _assert_fade_in_to_target(sp_sp_fade_in, 0.85, "Spotify->Spotify fade-in")
+    if not sp_sp_fade_in or abs(sp_sp_fade_in[0] - 0.0) > 1e-6:
+        raise AssertionError(f"Spotify->Spotify fade-in must start at 0.0 after playTrack: {sp_sp_fade_in!r}")
+    _assert_fade_in_to_target(sp_sp_fade_in[1:], 0.85, "Spotify->Spotify fade-in")
     st_sp2 = res["stateAfterSpotify2"]
     if (
         st_sp2["isPlaying"] is not True
@@ -4003,12 +4005,11 @@ try {
         vols_before = [e["volume"] for e in ev_list[:p_idx] if e["kind"] == "spotify:setVolume"]
         vols_after = [e["volume"] for e in ev_list[p_idx + 1 :] if e["kind"] == "spotify:setVolume"]
         if (
-            len(vols_before) != 1
-            or abs(vols_before[0] - target) > 1e-6
-            or vols_after != []
-            or abs(ev_list[p_idx]["volumeAtCall"] - target) > 1e-6
+            vols_before != []
+            or len(vols_after) != 1
+            or abs(vols_after[0] - target) > 1e-6
         ):
-            raise AssertionError(f"{label}: expected direct volume {target} without ramp steps, got {ev_list!r}")
+            raise AssertionError(f"{label}: expected direct volume {target} after playTrack without ramp steps, got {ev_list!r}")
         if state["isPlaying"] is not True or abs(state["volume"] - target) > 1e-6:
             raise AssertionError(f"{label}: unexpected final state {state!r}")
 
@@ -6056,8 +6057,7 @@ try {
     if (urlStr === 'https://api.spotify.com/v1/me/player/devices' && method === 'GET') {
       deviceFetchCount += 1;
       // Call 1: initial discoverConnectDevice -> old-dead-device
-      // Call 2: in-place rediscovery inside playTrack 404 -> empty [] so invalidateDevice + ensureReady runs
-      // Call 3+: ensureReady() -> recovered-device-2
+      // Call 2+: in-place rediscovery inside playTrack 404 -> recovered-device-2
       if (deviceFetchCount === 1) {
         return new Response(
           JSON.stringify({
@@ -6067,12 +6067,6 @@ try {
           }),
           { status: 200, headers: { 'Content-Type': 'application/json' } },
         );
-      }
-      if (deviceFetchCount === 2) {
-        return new Response(JSON.stringify({ devices: [] }), {
-          status: 200,
-          headers: { 'Content-Type': 'application/json' },
-        });
       }
       return new Response(
         JSON.stringify({
@@ -6200,6 +6194,193 @@ try {
             raise AssertionError(f"App.tsx missing required Spotify resilience wiring token: {token!r}")
 
 
+def check_spotify_connect_stability() -> None:
+    """Module 32: Verify Spotify Connect stability (404 volume, playAt order, connect ensureReady)."""
+    script = """
+import { AudioController } from './src/services/audioController.ts';
+import {
+  SPOTIFY_AUTH_STORAGE_KEY,
+  SPOTIFY_SCOPES,
+  clearProactiveRefreshTimer,
+  logoutSpotify,
+} from './src/services/spotifyAuth.ts';
+import { SpotifyPlayerService } from './src/services/spotifyPlayer.ts';
+
+const originalWindow = globalThis.window;
+const originalFetch = globalThis.fetch;
+
+const storageMap = new Map();
+const mockLocalStorage = {
+  getItem: (key) => (storageMap.has(key) ? storageMap.get(key) : null),
+  setItem: (key, value) => {
+    storageMap.set(key, String(value));
+  },
+  removeItem: (key) => {
+    storageMap.delete(key);
+  },
+  clear: () => {
+    storageMap.clear();
+  },
+  key: (index) => Array.from(storageMap.keys())[index] ?? null,
+  get length() {
+    return storageMap.size;
+  },
+};
+
+globalThis.window = { localStorage: mockLocalStorage };
+mockLocalStorage.setItem(
+  SPOTIFY_AUTH_STORAGE_KEY,
+  JSON.stringify({
+    accessToken: 'oracle-connect-token',
+    refreshToken: 'oracle-connect-refresh',
+    expiresAt: Date.now() + 3600_000,
+    tokenType: 'Bearer',
+    scope: SPOTIFY_SCOPES,
+    clientId: 'oracle-client-id',
+  }),
+);
+
+let volume404Calls = 0;
+let deviceDiscoveryCalls = 0;
+let devicesReturnEmpty = false;
+
+globalThis.fetch = async (url, init = {}) => {
+  const urlStr = String(url);
+  const method = (init.method || 'GET').toUpperCase();
+
+  if (urlStr === 'https://api.spotify.com/v1/me/player/devices' && method === 'GET') {
+    deviceDiscoveryCalls += 1;
+    return new Response(
+      JSON.stringify({
+        devices: devicesReturnEmpty
+          ? []
+          : [{ id: 'connect-dev-1', name: 'Arena Speaker', is_active: true, is_restricted: false, type: 'Speaker' }],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }
+
+  if (urlStr.startsWith('https://api.spotify.com/v1/me/player/volume') && method === 'PUT') {
+    volume404Calls += 1;
+    return new Response(
+      JSON.stringify({ error: { status: 404, message: 'Device not found' } }),
+      { status: 404, headers: { 'Content-Type': 'application/json' } },
+    );
+  }
+
+  if (urlStr.startsWith('https://api.spotify.com/v1/me/player/play') && method === 'PUT') {
+    return new Response(null, { status: 204 });
+  }
+
+  if (urlStr.startsWith('https://api.spotify.com/v1/me/player/pause') && method === 'PUT') {
+    return new Response(null, { status: 204 });
+  }
+
+  return new Response('unexpected', { status: 500 });
+};
+
+try {
+  // 1. sendConnectVolume (via setVolume) on 404 does NOT invalidate isReady() / getDeviceId()
+  const service = new SpotifyPlayerService();
+  await service.discoverConnectDevice('oracle-client-id', { targetMode: 'connect' });
+  await service.setVolume(0.5);
+  const readyAfterVolume404 = service.isReady();
+  const deviceAfterVolume404 = service.getDeviceId();
+
+  // 2. AudioController.playAt() calls playTrack() BEFORE setVolume(), and stays in 'spotify' mode on volume 404
+  const callOrder = [];
+  const controller = new AudioController({
+    isReady: () => service.isReady(),
+    getDeviceId: () => service.getDeviceId(),
+    getDeviceName: () => service.getDeviceName(),
+    ensureReady: () => service.ensureReady('oracle-client-id'),
+    playTrack: async (trackUri, positionMs) => {
+      callOrder.push('playTrack');
+      await service.playTrack(trackUri, positionMs, 'oracle-client-id');
+    },
+    pause: () => service.pause(),
+    setVolume: async (volume) => {
+      callOrder.push('setVolume');
+      await service.setVolume(volume);
+    },
+  });
+
+  await controller.playAt('spotify:track:4QcBuV31ukMvsvviytKjWx', 1200, 0.75);
+  const snapshotAfterPlayAt = controller.getState();
+  controller.dispose();
+  service.disconnect();
+
+  // 3. ensureReady() in 'connect' mode never calls SDK connect()/disconnect(), only Connect discovery
+  const connectOnlyService = new SpotifyPlayerService();
+  devicesReturnEmpty = true;
+  await connectOnlyService.connect('oracle-client-id', 1.0, { targetMode: 'connect' });
+  devicesReturnEmpty = false;
+
+  let sdkConnectCalls = 0;
+  let sdkDisconnectCalls = 0;
+  const origConnect = connectOnlyService.connect.bind(connectOnlyService);
+  const origDisconnect = connectOnlyService.disconnect.bind(connectOnlyService);
+  connectOnlyService.connect = async (...args) => {
+    sdkConnectCalls += 1;
+    return origConnect(...args);
+  };
+  connectOnlyService.disconnect = () => {
+    sdkDisconnectCalls += 1;
+    return origDisconnect();
+  };
+
+  const discoveryBeforeEnsure = deviceDiscoveryCalls;
+  const ensureReadyResult = await connectOnlyService.ensureReady('oracle-client-id');
+  const discoveryDelta = deviceDiscoveryCalls - discoveryBeforeEnsure;
+  const readyAfterEnsure = connectOnlyService.isReady();
+  const deviceAfterEnsure = connectOnlyService.getDeviceId();
+  origDisconnect();
+
+  console.log(JSON.stringify({
+    volume404Calls,
+    readyAfterVolume404,
+    deviceAfterVolume404,
+    callOrder,
+    modeAfterPlayAt: snapshotAfterPlayAt.mode,
+    isPlayingAfterPlayAt: snapshotAfterPlayAt.isPlaying,
+    sdkConnectCalls,
+    sdkDisconnectCalls,
+    ensureReadyResult,
+    discoveryDelta,
+    readyAfterEnsure,
+    deviceAfterEnsure,
+  }));
+} finally {
+  clearProactiveRefreshTimer();
+  logoutSpotify();
+  globalThis.fetch = originalFetch;
+  if (originalWindow === undefined) {
+    delete globalThis.window;
+  } else {
+    globalThis.window = originalWindow;
+  }
+}
+"""
+    res = run_ts_script(script)
+
+    if res["volume404Calls"] < 1:
+        raise AssertionError(f"Expected setVolume() to trigger Connect volume PUT, got {res['volume404Calls']}")
+    if res["readyAfterVolume404"] is not True or res["deviceAfterVolume404"] != "connect-dev-1":
+        raise AssertionError(f"sendConnectVolume 404 invalidated device state: {res!r}")
+
+    if res["callOrder"] != ["playTrack", "setVolume"]:
+        raise AssertionError(f"AudioController.playAt() must call playTrack() before setVolume(), got {res['callOrder']!r}")
+    if res["modeAfterPlayAt"] != "spotify" or res["isPlayingAfterPlayAt"] is not True:
+        raise AssertionError(f"AudioController.playAt() did not remain in 'spotify' mode after volume 404: {res!r}")
+
+    if res["sdkConnectCalls"] != 0 or res["sdkDisconnectCalls"] != 0:
+        raise AssertionError(f"ensureReady() in connect mode invoked SDK connect/disconnect: {res!r}")
+    if res["ensureReadyResult"] is not True or res["discoveryDelta"] < 1:
+        raise AssertionError(f"ensureReady() in connect mode did not run Connect discovery: {res!r}")
+    if res["readyAfterEnsure"] is not True or res["deviceAfterEnsure"] != "connect-dev-1":
+        raise AssertionError(f"ensureReady() in connect mode did not restore device readiness: {res!r}")
+
+
 def main() -> int:
     checks = [
         ("1. Production build & dist/ artifacts", check_production_build),
@@ -6233,6 +6414,7 @@ def main() -> int:
         ("29. Spotify Device Selector (DEFAULT_SETTINGS, JSON round-trip, Connect-only connect(), SetupView UI)", check_spotify_device_selector_connect),
         ("30. autoDuckOnScript (DEFAULT_SETTINGS, MatchProfile, JSON round-trip, Goal/Penalty/SetupView wiring)", check_auto_duck_on_script_wiring),
         ("31. Spotify resilience hardening (invalid_grant, logout race, 404/401 recovery, App.tsx resume wiring)", check_spotify_resilience_hardening),
+        ("32. Spotify Connect stability (404 volume, playAt order, connect ensureReady)", check_spotify_connect_stability),
     ]
 
     for label, fn in checks:

@@ -317,11 +317,19 @@ export class SpotifyPlayerService {
   public async discoverConnectDevice(
     clientId?: string,
     options?: SpotifyConnectTargetOptions,
+    excludeDeviceIds?: string[],
   ): Promise<{ id: string; name: string } | null> {
     const available = await this.listAvailableDevices(clientId);
-    if (available.length === 0) {
+    const excluded = new Set(
+      (excludeDeviceIds ?? []).map((id) => id.trim()).filter(Boolean),
+    );
+    const candidates = available.filter((d) => !excluded.has(d.id));
+    if (candidates.length === 0) {
       return null;
     }
+
+    const realDevices = candidates.filter((d) => d.name !== SPOTIFY_PLAYER_NAME);
+    const pool = realDevices.length > 0 ? realDevices : candidates;
 
     const preferredDeviceId = (
       options?.preferredDeviceId ?? this.targetOptions.preferredDeviceId
@@ -333,16 +341,15 @@ export class SpotifyPlayerService {
 
     const chosen =
       (preferredDeviceId
-        ? available.find((d) => d.id === preferredDeviceId)
+        ? pool.find((d) => d.id === preferredDeviceId)
         : undefined) ??
       (preferredDeviceName
-        ? available.find(
+        ? pool.find(
             (d) => d.name.toLowerCase() === preferredDeviceNameLower,
           )
         : undefined) ??
-      available.find((d) => d.isActive && d.name !== SPOTIFY_PLAYER_NAME) ??
-      available.find((d) => d.isActive) ??
-      available[0];
+      pool.find((d) => d.isActive) ??
+      pool[0];
 
     this.transportMode = 'connect';
     this.deviceId = chosen.id;
@@ -363,18 +370,27 @@ export class SpotifyPlayerService {
     if (!token) {
       return false;
     }
-    if (this.targetOptions.targetMode !== 'connect') {
-      const sdkConnected = await this.connect(
+    if (
+      this.transportMode === 'connect' ||
+      this.targetOptions.targetMode === 'connect'
+    ) {
+      const device = await this.discoverConnectDevice(
         effectiveClientId,
-        1.0,
         this.targetOptions,
       );
-      if (sdkConnected) {
-        return true;
-      }
-      if (this.targetOptions.targetMode === 'sdk') {
-        return false;
-      }
+      return device !== null;
+    }
+
+    const sdkConnected = await this.connect(
+      effectiveClientId,
+      1.0,
+      this.targetOptions,
+    );
+    if (sdkConnected) {
+      return true;
+    }
+    if (this.targetOptions.targetMode === 'sdk') {
+      return false;
     }
     const device = await this.discoverConnectDevice(
       effectiveClientId,
@@ -776,9 +792,11 @@ export class SpotifyPlayerService {
 
     const sendPlayRequest = async (
       accessToken: string,
-      targetDeviceId: string,
+      targetDeviceId?: string,
     ): Promise<Response> => {
-      const url = `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(targetDeviceId)}`;
+      const url = targetDeviceId
+        ? `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(targetDeviceId)}`
+        : 'https://api.spotify.com/v1/me/player/play';
       const init: RequestInit = {
         method: 'PUT',
         headers: {
@@ -797,6 +815,29 @@ export class SpotifyPlayerService {
       }
     };
 
+    const transferPlayback = async (
+      accessToken: string,
+      targetDeviceId: string,
+      play = false,
+    ): Promise<boolean> => {
+      try {
+        const transferRes = await fetch('https://api.spotify.com/v1/me/player', {
+          method: 'PUT',
+          headers: {
+            Authorization: `Bearer ${accessToken}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({
+            device_ids: [targetDeviceId],
+            play,
+          }),
+        });
+        return transferRes.ok;
+      } catch {
+        return false;
+      }
+    };
+
     let response = await sendPlayRequest(token, this.deviceId);
 
     if (response.status === 401) {
@@ -808,47 +849,40 @@ export class SpotifyPlayerService {
     }
 
     if (response.status === 404) {
-      let retryDeviceId: string | null = null;
-      try {
-        const transferRes = await fetch('https://api.spotify.com/v1/me/player', {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${token}`,
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            device_ids: [this.deviceId],
-            play: false,
-          }),
-        });
-        if (transferRes.ok) {
-          retryDeviceId = this.deviceId;
-        }
-      } catch {
-        // Fall through to Connect device rediscovery
+      const deadDeviceId = this.deviceId;
+      const transferred = await transferPlayback(token, deadDeviceId, false);
+      if (transferred) {
+        response = await sendPlayRequest(token, deadDeviceId);
       }
 
-      if (!retryDeviceId && this.targetOptions.targetMode !== 'sdk') {
+      if (response.status === 404 && this.targetOptions.targetMode !== 'sdk') {
         const discovered = await this.discoverConnectDevice(
           effectiveClientId,
           this.targetOptions,
+          [deadDeviceId],
         );
         if (discovered) {
-          retryDeviceId = discovered.id;
+          response = await sendPlayRequest(token, discovered.id);
+          if (response.status === 404) {
+            const transferredDiscovered = await transferPlayback(
+              token,
+              discovered.id,
+              false,
+            );
+            if (transferredDiscovered) {
+              response = await sendPlayRequest(token, discovered.id);
+            }
+          }
         }
-      }
-
-      if (retryDeviceId) {
-        response = await sendPlayRequest(token, retryDeviceId);
       }
 
       if (response.status === 404) {
-        this.invalidateDevice();
-        const recovered = await this.ensureReady(effectiveClientId);
-        if (recovered && this.deviceId) {
-          response = await sendPlayRequest(token, this.deviceId);
-        }
+        response = await sendPlayRequest(token);
       }
+    }
+
+    if (response.status === 403) {
+      response = await sendPlayRequest(token);
     }
 
     if (!response.ok) {
@@ -945,7 +979,8 @@ export class SpotifyPlayerService {
         }
       }
       if (response.status === 404) {
-        this.invalidateDevice();
+        // Calm Tech: do not invalidate device on /volume 404; playTrack owns device lifecycle.
+        return;
       }
     } catch {
       // Calm Tech: ignore transient volume error

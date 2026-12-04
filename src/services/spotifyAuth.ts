@@ -26,8 +26,32 @@ interface PendingPkceState {
   redirectUri: string;
 }
 
+export type SpotifyAuthListener = (auth: StoredSpotifyAuth | null) => void;
+
 let proactiveRefreshTimer: ReturnType<typeof setTimeout> | null = null;
+let scheduledRefreshExpiresAt: number | null = null;
 let inFlightRefresh: Promise<StoredSpotifyAuth | null> | null = null;
+let authGeneration = 0;
+const authListeners = new Set<SpotifyAuthListener>();
+
+function notifyAuthListeners(auth: StoredSpotifyAuth | null): void {
+  for (const listener of Array.from(authListeners)) {
+    try {
+      listener(auth);
+    } catch {
+      // Calm Tech: isolate listener errors
+    }
+  }
+}
+
+export function subscribeSpotifyAuth(
+  listener: SpotifyAuthListener,
+): () => void {
+  authListeners.add(listener);
+  return () => {
+    authListeners.delete(listener);
+  };
+}
 
 function hasBrowserStorage(): boolean {
   return (
@@ -163,6 +187,7 @@ export function clearProactiveRefreshTimer(): void {
     clearTimeout(proactiveRefreshTimer);
     proactiveRefreshTimer = null;
   }
+  scheduledRefreshExpiresAt = null;
 }
 
 export function scheduleProactiveRefresh(
@@ -170,18 +195,37 @@ export function scheduleProactiveRefresh(
   onRefreshed?: (updated: StoredSpotifyAuth | null) => void,
   clientIdOverride?: string,
 ): void {
-  clearProactiveRefreshTimer();
   if (typeof window === 'undefined' || !auth.refreshToken) {
+    clearProactiveRefreshTimer();
     return;
   }
+
+  if (
+    proactiveRefreshTimer !== null &&
+    scheduledRefreshExpiresAt !== null &&
+    Math.abs(scheduledRefreshExpiresAt - auth.expiresAt) <= 10_000
+  ) {
+    return;
+  }
+
+  clearProactiveRefreshTimer();
+  scheduledRefreshExpiresAt = auth.expiresAt;
 
   const refreshAheadMs = 120_000;
   const delayMs = Math.max(10_000, auth.expiresAt - Date.now() - refreshAheadMs);
   const effectiveClientId = resolveSpotifyClientId(clientIdOverride, auth);
 
   proactiveRefreshTimer = setTimeout(() => {
+    proactiveRefreshTimer = null;
+    scheduledRefreshExpiresAt = null;
     void refreshSpotifyToken(effectiveClientId).then((updated) => {
       onRefreshed?.(updated);
+      if (!updated) {
+        const current = getStoredSpotifyAuth();
+        if (current?.refreshToken && !isTokenExpiringSoon(current, 0)) {
+          scheduleProactiveRefresh(current, onRefreshed, effectiveClientId);
+        }
+      }
     });
   }, delayMs);
 }
@@ -269,6 +313,8 @@ export async function startSpotifyLogin(
   const url = await buildSpotifyAuthorizeUrl(clientId, redirectUri);
   window.location.assign(url);
 }
+
+export const startSpotifyAuth = startSpotifyLogin;
 
 interface SpotifyTokenEndpointResponse {
   access_token: string;
@@ -360,9 +406,28 @@ export async function handleSpotifyCallback(
     clientId,
   };
 
+  authGeneration += 1;
   writeJsonStorage(SPOTIFY_AUTH_STORAGE_KEY, auth);
   scheduleProactiveRefresh(auth);
+  notifyAuthListeners(auth);
   return auth;
+}
+
+const REFRESH_RETRY_BACKOFF_MS = [1_000, 2_000] as const;
+
+function sleepMs(ms: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, ms);
+  });
+}
+
+export function clearSpotifyTokenStorage(): void {
+  authGeneration += 1;
+  inFlightRefresh = null;
+  clearProactiveRefreshTimer();
+  removeStorageItem(SPOTIFY_AUTH_STORAGE_KEY);
+  removeStorageItem(SPOTIFY_PKCE_STORAGE_KEY);
+  notifyAuthListeners(null);
 }
 
 export async function refreshSpotifyToken(
@@ -372,62 +437,111 @@ export async function refreshSpotifyToken(
     return inFlightRefresh;
   }
 
-  inFlightRefresh = (async () => {
+  const startGen = authGeneration;
+  const refreshPromise = (async (): Promise<StoredSpotifyAuth | null> => {
     const existing = getStoredSpotifyAuth();
     const clientId = resolveSpotifyClientId(clientIdOverride, existing);
     if (!existing?.refreshToken) {
       return null;
     }
 
-    try {
-      const body = new URLSearchParams({
-        grant_type: 'refresh_token',
-        refresh_token: existing.refreshToken,
-        client_id: clientId,
-      });
+    const body = new URLSearchParams({
+      grant_type: 'refresh_token',
+      refresh_token: existing.refreshToken,
+      client_id: clientId,
+    });
 
-      const response = await fetch(SPOTIFY_TOKEN_URL, {
-        method: 'POST',
-        headers: {
-          'Content-Type': 'application/x-www-form-urlencoded',
-        },
-        body: body.toString(),
-      });
-
-      if (!response.ok) {
+    const maxAttempts = 1 + REFRESH_RETRY_BACKOFF_MS.length;
+    for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+      if (authGeneration !== startGen) {
         return null;
       }
 
-      const data = (await response.json()) as SpotifyTokenEndpointResponse;
-      if (!data.access_token) {
-        return null;
+      let shouldRetry = false;
+      try {
+        const response = await fetch(SPOTIFY_TOKEN_URL, {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/x-www-form-urlencoded',
+          },
+          body: body.toString(),
+        });
+
+        if (authGeneration !== startGen) {
+          return null;
+        }
+
+        let data: Partial<SpotifyTokenEndpointResponse> = {};
+        try {
+          data = (await response.json()) as Partial<SpotifyTokenEndpointResponse>;
+        } catch {
+          data = {};
+        }
+
+        if (authGeneration !== startGen) {
+          return null;
+        }
+
+        if (!response.ok) {
+          const isPermanentAuthFailure =
+            response.status === 401 ||
+            (response.status === 400 && data.error === 'invalid_grant');
+          if (isPermanentAuthFailure) {
+            clearSpotifyTokenStorage();
+            return null;
+          }
+
+          if (response.status >= 500 || response.status === 429) {
+            shouldRetry = true;
+          } else {
+            return null;
+          }
+        } else if (!data.access_token) {
+          return null;
+        } else {
+          const expiresInSec =
+            typeof data.expires_in === 'number' && data.expires_in > 0
+              ? data.expires_in
+              : 3600;
+
+          const updated: StoredSpotifyAuth = {
+            accessToken: data.access_token,
+            refreshToken: data.refresh_token || existing.refreshToken,
+            expiresAt: Date.now() + expiresInSec * 1000,
+            tokenType: data.token_type ?? existing.tokenType,
+            scope: data.scope ?? existing.scope,
+            clientId,
+          };
+
+          writeJsonStorage(SPOTIFY_AUTH_STORAGE_KEY, updated);
+          scheduleProactiveRefresh(updated, undefined, clientId);
+          notifyAuthListeners(updated);
+          return updated;
+        }
+      } catch {
+        if (authGeneration !== startGen) {
+          return null;
+        }
+        shouldRetry = true;
       }
 
-      const expiresInSec =
-        typeof data.expires_in === 'number' && data.expires_in > 0
-          ? data.expires_in
-          : 3600;
+      if (shouldRetry && attempt < REFRESH_RETRY_BACKOFF_MS.length) {
+        await sleepMs(REFRESH_RETRY_BACKOFF_MS[attempt]);
+        if (authGeneration !== startGen) {
+          return null;
+        }
+      }
+    }
 
-      const updated: StoredSpotifyAuth = {
-        accessToken: data.access_token,
-        refreshToken: data.refresh_token || existing.refreshToken,
-        expiresAt: Date.now() + expiresInSec * 1000,
-        tokenType: data.token_type ?? existing.tokenType,
-        scope: data.scope ?? existing.scope,
-        clientId,
-      };
-
-      writeJsonStorage(SPOTIFY_AUTH_STORAGE_KEY, updated);
-      scheduleProactiveRefresh(updated, undefined, clientId);
-      return updated;
-    } catch {
-      return null;
-    } finally {
+    return null;
+  })().finally(() => {
+    if (inFlightRefresh === refreshPromise) {
       inFlightRefresh = null;
     }
-  })();
+  });
 
-  return inFlightRefresh;
+  inFlightRefresh = refreshPromise;
+  return refreshPromise;
 }
 
 export async function getValidSpotifyAccessToken(
@@ -448,8 +562,23 @@ export async function getValidSpotifyAccessToken(
   return refreshed ? refreshed.accessToken : null;
 }
 
+export async function ensureFreshSpotifyTokenOnResume(
+  clientIdOverride?: string,
+): Promise<StoredSpotifyAuth | null> {
+  const stored = getStoredSpotifyAuth();
+  if (!stored || !stored.refreshToken) {
+    return null;
+  }
+
+  const effectiveClientId = resolveSpotifyClientId(clientIdOverride, stored);
+  if (isTokenExpiringSoon(stored, 180_000)) {
+    return refreshSpotifyToken(effectiveClientId);
+  }
+
+  scheduleProactiveRefresh(stored, undefined, effectiveClientId);
+  return stored;
+}
+
 export function logoutSpotify(): void {
-  clearProactiveRefreshTimer();
-  removeStorageItem(SPOTIFY_AUTH_STORAGE_KEY);
-  removeStorageItem(SPOTIFY_PKCE_STORAGE_KEY);
+  clearSpotifyTokenStorage();
 }

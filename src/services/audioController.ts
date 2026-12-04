@@ -689,6 +689,7 @@ export class AudioController {
             isDucked: false,
             positionMs: safePosition,
             currentTrack: track,
+            deviceId: this.adapter.isReady() ? this.state.deviceId : null,
             statusMessage: 'Simulerat Läge (Spotify fallback)',
             error: message,
           });
@@ -701,6 +702,7 @@ export class AudioController {
           isDucked: false,
           positionMs: safePosition,
           currentTrack: track,
+          deviceId: null,
           error: null,
         });
       }

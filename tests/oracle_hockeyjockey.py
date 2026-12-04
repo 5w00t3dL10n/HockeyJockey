@@ -5930,6 +5930,276 @@ console.log(JSON.stringify({
             raise AssertionError(f"SetupView.tsx missing required autoDuckOnScript token: {token!r}")
 
 
+def check_spotify_resilience_hardening() -> None:
+    """31. Verify Spotify OAuth invalid_grant cleanup, logout race guard, 404/401 recovery, and App.tsx resume wiring."""
+    script = """
+import {
+  SPOTIFY_AUTH_STORAGE_KEY,
+  SPOTIFY_SCOPES,
+  clearProactiveRefreshTimer,
+  getStoredSpotifyAuth,
+  logoutSpotify,
+  refreshSpotifyToken,
+  subscribeSpotifyAuth,
+} from './src/services/spotifyAuth.ts';
+import { SpotifyPlayerService } from './src/services/spotifyPlayer.ts';
+
+const hadOriginalWindow = 'window' in globalThis;
+const originalWindow = globalThis.window;
+const originalFetch = globalThis.fetch;
+
+const storageMap = new Map();
+const mockLocalStorage = {
+  getItem: (key) => (storageMap.has(key) ? storageMap.get(key) : null),
+  setItem: (key, value) => {
+    storageMap.set(key, String(value));
+  },
+  removeItem: (key) => {
+    storageMap.delete(key);
+  },
+  clear: () => {
+    storageMap.clear();
+  },
+  key: (index) => Array.from(storageMap.keys())[index] ?? null,
+  get length() {
+    return storageMap.size;
+  },
+};
+
+globalThis.window = { localStorage: mockLocalStorage };
+
+const seedAuth = (accessToken = 'initial-access-token', refreshToken = 'initial-refresh-token') => {
+  mockLocalStorage.setItem(
+    SPOTIFY_AUTH_STORAGE_KEY,
+    JSON.stringify({
+      accessToken,
+      refreshToken,
+      expiresAt: Date.now() + 3600_000,
+      tokenType: 'Bearer',
+      scope: SPOTIFY_SCOPES,
+      clientId: 'oracle-client-id',
+    }),
+  );
+};
+
+try {
+  // 1. 400 invalid_grant clears localStorage & notifies listeners with null
+  seedAuth('token-before-invalid-grant', 'bad-refresh-token');
+  const authEvents = [];
+  const unsubscribe = subscribeSpotifyAuth((auth) => {
+    authEvents.push(auth === null ? null : auth.accessToken);
+  });
+
+  globalThis.fetch = async (url) => {
+    if (String(url) === 'https://accounts.spotify.com/api/token') {
+      return new Response(
+        JSON.stringify({ error: 'invalid_grant', error_description: 'Refresh token revoked' }),
+        { status: 400, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+
+  const invalidGrantResult = await refreshSpotifyToken('oracle-client-id');
+  const storedAfterInvalidGrant = getStoredSpotifyAuth();
+  const rawAfterInvalidGrant = mockLocalStorage.getItem(SPOTIFY_AUTH_STORAGE_KEY);
+  unsubscribe();
+
+  // 2. logoutSpotify() during in-flight refreshSpotifyToken() never writes back stale token
+  seedAuth('token-before-race', 'race-refresh-token');
+  let releaseRaceFetch;
+  const raceFetchGate = new Promise((resolve) => {
+    releaseRaceFetch = resolve;
+  });
+
+  globalThis.fetch = async (url) => {
+    if (String(url) === 'https://accounts.spotify.com/api/token') {
+      await raceFetchGate;
+      return new Response(
+        JSON.stringify({
+          access_token: 'stale-token-must-not-persist',
+          refresh_token: 'stale-refresh-token',
+          expires_in: 3600,
+          token_type: 'Bearer',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+    return new Response('unexpected', { status: 500 });
+  };
+
+  const pendingRefresh = refreshSpotifyToken('oracle-client-id');
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  logoutSpotify();
+  releaseRaceFetch();
+  const raceRefreshResult = await pendingRefresh;
+  const storedAfterRace = getStoredSpotifyAuth();
+  const rawAfterRace = mockLocalStorage.getItem(SPOTIFY_AUTH_STORAGE_KEY);
+
+  // 3. SpotifyPlayerService.playTrack() 404 -> invalidateDevice() + ensureReady() recovery,
+  //    and pause() 401 -> token refresh retry
+  seedAuth('old-access-token', 'valid-refresh-token');
+  let deviceFetchCount = 0;
+  let playAttemptCount = 0;
+  const playDeviceIds = [];
+  const pauseAuthHeaders = [];
+
+  globalThis.fetch = async (url, init = {}) => {
+    const urlStr = String(url);
+    const method = (init.method || 'GET').toUpperCase();
+    const headers = init.headers || {};
+    const authHeader =
+      typeof headers.get === 'function'
+        ? headers.get('Authorization')
+        : headers.Authorization || headers.authorization || null;
+
+    if (urlStr === 'https://api.spotify.com/v1/me/player/devices' && method === 'GET') {
+      deviceFetchCount += 1;
+      // Call 1: initial discoverConnectDevice -> old-dead-device
+      // Call 2: in-place rediscovery inside playTrack 404 -> empty [] so invalidateDevice + ensureReady runs
+      // Call 3+: ensureReady() -> recovered-device-2
+      if (deviceFetchCount === 1) {
+        return new Response(
+          JSON.stringify({
+            devices: [
+              { id: 'old-dead-device', name: 'Old PC', is_active: true, is_restricted: false, type: 'Computer' },
+            ],
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      if (deviceFetchCount === 2) {
+        return new Response(JSON.stringify({ devices: [] }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          devices: [
+            { id: 'recovered-device-2', name: 'Arena PC', is_active: true, is_restricted: false, type: 'Computer' },
+          ],
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
+    if (urlStr.startsWith('https://api.spotify.com/v1/me/player/play') && method === 'PUT') {
+      playAttemptCount += 1;
+      const parsed = new URL(urlStr);
+      playDeviceIds.push(parsed.searchParams.get('device_id'));
+      if (playAttemptCount === 1) {
+        return new Response(
+          JSON.stringify({ error: { status: 404, message: 'Device not found' } }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(null, { status: 204 });
+    }
+
+    if (urlStr === 'https://api.spotify.com/v1/me/player' && method === 'PUT') {
+      return new Response(null, { status: 404 });
+    }
+
+    if (urlStr.startsWith('https://api.spotify.com/v1/me/player/pause') && method === 'PUT') {
+      pauseAuthHeaders.push(authHeader);
+      if (pauseAuthHeaders.length === 1) {
+        return new Response(
+          JSON.stringify({ error: { status: 401, message: 'The access token expired' } }),
+          { status: 401, headers: { 'Content-Type': 'application/json' } },
+        );
+      }
+      return new Response(null, { status: 204 });
+    }
+
+    if (urlStr === 'https://accounts.spotify.com/api/token' && method === 'POST') {
+      return new Response(
+        JSON.stringify({
+          access_token: 'refreshed-pause-token',
+          refresh_token: 'valid-refresh-token',
+          expires_in: 3600,
+          token_type: 'Bearer',
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
+    return new Response('unexpected', { status: 500 });
+  };
+
+  const service = new SpotifyPlayerService();
+  await service.discoverConnectDevice('oracle-client-id', { targetMode: 'connect' });
+  await service.playTrack('spotify:track:4QcBuV31ukMvsvviytKjWx', 5000, 'oracle-client-id');
+  const deviceAfterPlayRecovery = service.getDeviceId();
+  const readyAfterPlayRecovery = service.isReady();
+
+  await service.pause();
+  const storedAfterPauseRefresh = getStoredSpotifyAuth();
+  service.disconnect();
+
+  console.log(JSON.stringify({
+    invalidGrantResult,
+    storedAfterInvalidGrant,
+    rawAfterInvalidGrant,
+    authEvents,
+    raceRefreshResult,
+    storedAfterRace,
+    rawAfterRace,
+    playDeviceIds,
+    deviceAfterPlayRecovery,
+    readyAfterPlayRecovery,
+    pauseAuthHeaders,
+    accessTokenAfterPauseRefresh: storedAfterPauseRefresh?.accessToken ?? null,
+  }));
+} finally {
+  clearProactiveRefreshTimer();
+  logoutSpotify();
+  globalThis.fetch = originalFetch;
+  if (originalWindow === undefined) {
+    delete globalThis.window;
+  } else {
+    globalThis.window = originalWindow;
+  }
+}
+"""
+    res = run_ts_script(script)
+
+    if res["invalidGrantResult"] is not None:
+        raise AssertionError(f"Expected null from refreshSpotifyToken on 400 invalid_grant, got {res['invalidGrantResult']!r}")
+    if res["storedAfterInvalidGrant"] is not None or res["rawAfterInvalidGrant"] is not None:
+        raise AssertionError(f"400 invalid_grant did not clear localStorage: {res!r}")
+    if None not in res["authEvents"]:
+        raise AssertionError(f"subscribeSpotifyAuth was not notified with null on invalid_grant: {res['authEvents']!r}")
+
+    if res["raceRefreshResult"] is not None:
+        raise AssertionError(f"Expected null when logoutSpotify() cancelled in-flight refresh, got {res['raceRefreshResult']!r}")
+    if res["storedAfterRace"] is not None or res["rawAfterRace"] is not None:
+        raise AssertionError(f"logoutSpotify() race wrote back stale token: {res!r}")
+
+    if res["playDeviceIds"] != ["old-dead-device", "recovered-device-2"]:
+        raise AssertionError(f"playTrack 404 recovery did not re-target recovered device: {res['playDeviceIds']!r}")
+    if res["deviceAfterPlayRecovery"] != "recovered-device-2" or res["readyAfterPlayRecovery"] is not True:
+        raise AssertionError(f"SpotifyPlayerService not ready on recovered device: {res!r}")
+
+    if res["pauseAuthHeaders"] != ["Bearer old-access-token", "Bearer refreshed-pause-token"]:
+        raise AssertionError(f"pause() 401 did not retry with refreshed token: {res['pauseAuthHeaders']!r}")
+    if res["accessTokenAfterPauseRefresh"] != "refreshed-pause-token":
+        raise AssertionError(f"Updated token after pause() 401 refresh missing: {res['accessTokenAfterPauseRefresh']!r}")
+
+    app_src = (PROJECT_ROOT / "src" / "App.tsx").read_text(encoding="utf-8")
+    for token in (
+        "reconnectInFlightRef",
+        "window.addEventListener('online'",
+        "document.addEventListener('visibilitychange'",
+        "document.visibilityState === 'visible'",
+        "ensureFreshSpotifyTokenOnResume",
+        "startSpotifyAuth",
+        "subscribeSpotifyAuth",
+    ):
+        if token not in app_src:
+            raise AssertionError(f"App.tsx missing required Spotify resilience wiring token: {token!r}")
+
+
 def main() -> int:
     checks = [
         ("1. Production build & dist/ artifacts", check_production_build),
@@ -5962,6 +6232,7 @@ def main() -> int:
         ("28. Arena Speaker DSP/prosody/Alma schema/profile/JSON round-trip & static UI/Vite wiring", check_tts_dsp_prosody_roundtrip_and_static_wiring),
         ("29. Spotify Device Selector (DEFAULT_SETTINGS, JSON round-trip, Connect-only connect(), SetupView UI)", check_spotify_device_selector_connect),
         ("30. autoDuckOnScript (DEFAULT_SETTINGS, MatchProfile, JSON round-trip, Goal/Penalty/SetupView wiring)", check_auto_duck_on_script_wiring),
+        ("31. Spotify resilience hardening (invalid_grant, logout race, 404/401 recovery, App.tsx resume wiring)", check_spotify_resilience_hardening),
     ]
 
     for label, fn in checks:

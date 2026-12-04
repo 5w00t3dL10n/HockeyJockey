@@ -11,7 +11,8 @@ import {
 export const SPOTIFY_PLAYER_NAME = 'Hockey DJ Booth';
 const SPOTIFY_SDK_SCRIPT_URL = 'https://sdk.scdn.co/spotify-player.js';
 const SPOTIFY_SDK_SCRIPT_ID = 'spotify-web-playback-sdk';
-const SDK_READY_TIMEOUT_MS = 2500;
+const SDK_READY_TIMEOUT_MS = 8000;
+const SDK_SCRIPT_LOAD_TIMEOUT_MS = 10_000;
 const CONNECT_VOLUME_THROTTLE_MS = 180;
 const NO_ACTIVE_DEVICE_ERROR =
   'Ingen aktiv Spotify-spelare hittades. Öppna Spotify-appen på datorn eller mobilen (eller aktivera Widevine DRM i webbläsaren) och klicka på Återanslut Spotify.';
@@ -165,6 +166,12 @@ export class SpotifyPlayerService {
     this.pendingConnectVolume = null;
   }
 
+  public invalidateDevice(): void {
+    this.ready = false;
+    this.deviceId = null;
+    this.deviceName = null;
+  }
+
   private teardownSdkPlayer(): void {
     if (this.player) {
       try {
@@ -192,16 +199,45 @@ export class SpotifyPlayerService {
     }
 
     this.sdkLoadPromise = new Promise<void>((resolve, reject) => {
+      let settled = false;
+      const timeoutId = setTimeout(() => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        this.sdkLoadPromise = null;
+        reject(new Error('Timeout vid laddning av Spotify Web Playback SDK.'));
+      }, SDK_SCRIPT_LOAD_TIMEOUT_MS);
+
+      const finishResolve = () => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timeoutId);
+        resolve();
+      };
+
+      const finishReject = (err: Error) => {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        clearTimeout(timeoutId);
+        this.sdkLoadPromise = null;
+        reject(err);
+      };
+
       const existingCallback = window.onSpotifyWebPlaybackSDKReady;
       window.onSpotifyWebPlaybackSDKReady = () => {
         existingCallback?.();
-        resolve();
+        finishResolve();
       };
 
       const existingScript = document.getElementById(SPOTIFY_SDK_SCRIPT_ID);
       if (existingScript) {
         if (window.Spotify?.Player) {
-          resolve();
+          finishResolve();
         }
         return;
       }
@@ -211,8 +247,7 @@ export class SpotifyPlayerService {
       script.src = SPOTIFY_SDK_SCRIPT_URL;
       script.async = true;
       script.onerror = () => {
-        this.sdkLoadPromise = null;
-        reject(new Error('Kunde inte ladda Spotify Web Playback SDK.'));
+        finishReject(new Error('Kunde inte ladda Spotify Web Playback SDK.'));
       };
       document.body.appendChild(script);
     });
@@ -323,13 +358,23 @@ export class SpotifyPlayerService {
     if (this.isReady()) {
       return true;
     }
-    if (this.targetOptions.targetMode === 'sdk') {
-      return false;
-    }
     const effectiveClientId = this.resolveClientId(clientId);
     const token = await getValidSpotifyAccessToken(effectiveClientId);
     if (!token) {
       return false;
+    }
+    if (this.targetOptions.targetMode !== 'connect') {
+      const sdkConnected = await this.connect(
+        effectiveClientId,
+        1.0,
+        this.targetOptions,
+      );
+      if (sdkConnected) {
+        return true;
+      }
+      if (this.targetOptions.targetMode === 'sdk') {
+        return false;
+      }
     }
     const device = await this.discoverConnectDevice(
       effectiveClientId,
@@ -433,11 +478,19 @@ export class SpotifyPlayerService {
       name: SPOTIFY_PLAYER_NAME,
       volume: clampedInitialVolume,
       getOAuthToken: (cb) => {
-        void getValidSpotifyAccessToken(this.clientId).then((freshToken) => {
+        void (async () => {
+          let freshToken = await getValidSpotifyAccessToken(this.clientId);
+          if (!freshToken) {
+            const refreshed = await refreshSpotifyToken(this.clientId);
+            freshToken = refreshed?.accessToken ?? null;
+          }
           if (freshToken) {
             cb(freshToken);
+          } else {
+            this.lastError = 'Spotify-token saknas eller har gått ut.';
+            this.callbacks.onError?.(this.lastError);
           }
-        });
+        })();
       },
     });
     this.player = player;
@@ -489,6 +542,7 @@ export class SpotifyPlayerService {
               this.targetOptions,
             );
             if (attemptId !== this.connectAttemptCounter) {
+              this.teardownSdkPlayer();
               finish(false);
               return false;
             }
@@ -503,6 +557,7 @@ export class SpotifyPlayerService {
             return true;
           }
 
+          this.teardownSdkPlayer();
           this.ready = false;
           this.deviceId = null;
           this.deviceName = null;
@@ -525,7 +580,7 @@ export class SpotifyPlayerService {
           ) {
             return;
           }
-          void triggerConnectFallback(false);
+          void triggerConnectFallback(true);
         }, SDK_READY_TIMEOUT_MS);
       };
 
@@ -536,6 +591,8 @@ export class SpotifyPlayerService {
         if (this.transportMode === 'connect' && this.ready) {
           return;
         }
+        authRetryAttempted = false;
+        authRetryInProgress = false;
         this.transportMode = 'sdk';
         this.deviceId = device_id;
         this.deviceName = SPOTIFY_PLAYER_NAME;
@@ -717,18 +774,28 @@ export class SpotifyPlayerService {
       position_ms: Math.max(0, Math.round(positionMs)),
     });
 
-    const sendPlayRequest = (accessToken: string, targetDeviceId: string) =>
-      fetch(
-        `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(targetDeviceId)}`,
-        {
-          method: 'PUT',
-          headers: {
-            Authorization: `Bearer ${accessToken}`,
-            'Content-Type': 'application/json',
-          },
-          body,
+    const sendPlayRequest = async (
+      accessToken: string,
+      targetDeviceId: string,
+    ): Promise<Response> => {
+      const url = `https://api.spotify.com/v1/me/player/play?device_id=${encodeURIComponent(targetDeviceId)}`;
+      const init: RequestInit = {
+        method: 'PUT',
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          'Content-Type': 'application/json',
         },
-      );
+        body,
+      };
+      try {
+        return await fetch(url, init);
+      } catch {
+        await new Promise((resolve) => {
+          setTimeout(resolve, 300);
+        });
+        return fetch(url, init);
+      }
+    };
 
     let response = await sendPlayRequest(token, this.deviceId);
 
@@ -774,9 +841,20 @@ export class SpotifyPlayerService {
       if (retryDeviceId) {
         response = await sendPlayRequest(token, retryDeviceId);
       }
+
+      if (response.status === 404) {
+        this.invalidateDevice();
+        const recovered = await this.ensureReady(effectiveClientId);
+        if (recovered && this.deviceId) {
+          response = await sendPlayRequest(token, this.deviceId);
+        }
+      }
     }
 
     if (!response.ok) {
+      if (response.status === 404 || response.status === 401) {
+        this.invalidateDevice();
+      }
       let detail = `HTTP ${response.status}`;
       try {
         const errJson = (await response.json()) as {
@@ -808,20 +886,32 @@ export class SpotifyPlayerService {
     if (!this.deviceId) {
       return;
     }
-    const token = await getValidSpotifyAccessToken(this.clientId);
+    let token = await getValidSpotifyAccessToken(this.clientId);
     if (!token) {
       return;
     }
-    try {
-      await fetch(
-        `https://api.spotify.com/v1/me/player/pause?device_id=${encodeURIComponent(this.deviceId)}`,
+    const sendPause = (accessToken: string, targetDeviceId: string) =>
+      fetch(
+        `https://api.spotify.com/v1/me/player/pause?device_id=${encodeURIComponent(targetDeviceId)}`,
         {
           method: 'PUT',
           headers: {
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${accessToken}`,
           },
         },
       );
+    try {
+      let response = await sendPause(token, this.deviceId);
+      if (response.status === 401) {
+        const refreshed = await refreshSpotifyToken(this.clientId);
+        if (refreshed?.accessToken && this.deviceId) {
+          token = refreshed.accessToken;
+          response = await sendPause(token, this.deviceId);
+        }
+      }
+      if (response.status === 404) {
+        this.invalidateDevice();
+      }
     } catch {
       // Calm Tech: ignore pause failure if device disconnected
     }
@@ -831,20 +921,32 @@ export class SpotifyPlayerService {
     if (this.transportMode !== 'connect' || !this.deviceId) {
       return;
     }
-    const token = await getValidSpotifyAccessToken(this.clientId);
+    let token = await getValidSpotifyAccessToken(this.clientId);
     if (!token) {
       return;
     }
-    try {
-      await fetch(
-        `https://api.spotify.com/v1/me/player/volume?volume_percent=${volumePercent}&device_id=${encodeURIComponent(this.deviceId)}`,
+    const sendVolume = (accessToken: string, targetDeviceId: string) =>
+      fetch(
+        `https://api.spotify.com/v1/me/player/volume?volume_percent=${volumePercent}&device_id=${encodeURIComponent(targetDeviceId)}`,
         {
           method: 'PUT',
           headers: {
-            Authorization: `Bearer ${token}`,
+            Authorization: `Bearer ${accessToken}`,
           },
         },
       );
+    try {
+      let response = await sendVolume(token, this.deviceId);
+      if (response.status === 401) {
+        const refreshed = await refreshSpotifyToken(this.clientId);
+        if (refreshed?.accessToken && this.deviceId) {
+          token = refreshed.accessToken;
+          response = await sendVolume(token, this.deviceId);
+        }
+      }
+      if (response.status === 404) {
+        this.invalidateDevice();
+      }
     } catch {
       // Calm Tech: ignore transient volume error
     }

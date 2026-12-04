@@ -9,15 +9,19 @@ import {
 import { SetupView } from './components/SetupView.tsx';
 import { TopBar } from './components/TopBar.tsx';
 import { useKeyboardShortcuts } from './hooks/useKeyboardShortcuts.ts';
+import { DEFAULT_SPOTIFY_CLIENT_ID } from './data/defaults.ts';
 import { audioController } from './services/audioController.ts';
 import { syncEmbeddedMediaArchive } from './services/localAudioStorage.ts';
 import {
   ensureConsistentLoopbackOrigin,
+  ensureFreshSpotifyTokenOnResume,
   getStoredSpotifyAuth,
   getValidSpotifyAccessToken,
   handleSpotifyCallback,
   logoutSpotify,
+  startSpotifyAuth,
   startSpotifyLogin,
+  subscribeSpotifyAuth,
 } from './services/spotifyAuth.ts';
 import { spotifyPlayerService } from './services/spotifyPlayer.ts';
 import { ttsService } from './services/ttsService.ts';
@@ -59,37 +63,83 @@ export function App() {
 
   const modalRef = useRef<ModalKeyboardHandle | null>(null);
   const oauthHandledRef = useRef(false);
+  const reconnectInFlightRef = useRef<Promise<void> | null>(null);
 
   const connectSpotifySdk = useCallback(async () => {
-    const currentSettings = useAppStore.getState().settings;
-    const clientId = currentSettings.spotifyClientId;
-    const token = await getValidSpotifyAccessToken(clientId);
-    if (!token) {
-      setIsSpotifyAuthenticated(false);
-      audioController.setSimulatedMode();
-      return;
+    if (reconnectInFlightRef.current) {
+      return reconnectInFlightRef.current;
     }
 
-    setIsSpotifyAuthenticated(true);
-    const connected = await spotifyPlayerService.connect(
-      clientId,
-      audioController.getState().volume,
-      {
-        targetMode: currentSettings.spotifyTargetMode,
-        preferredDeviceId: currentSettings.spotifyPreferredDeviceId,
-        preferredDeviceName: currentSettings.spotifyPreferredDeviceName,
-      },
-    );
-    if (!connected) {
-      audioController.setSimulatedMode(
-        'Ingen aktiv Spotify-spelare – Simulerat Läge',
+    const run = (async () => {
+      const currentSettings = useAppStore.getState().settings;
+      const effectiveClientId =
+        currentSettings.spotifyClientId.trim() || DEFAULT_SPOTIFY_CLIENT_ID;
+      const token = await getValidSpotifyAccessToken(effectiveClientId);
+      if (!token) {
+        setIsSpotifyAuthenticated(false);
+        audioController.setSimulatedMode('Spotify-session utgången – logga in igen');
+        setBannerMessage(
+          'Spotify-sessionen har löpt ut. Klicka på Anslut Spotify för att logga in igen.',
+        );
+        return;
+      }
+
+      setIsSpotifyAuthenticated(true);
+      const connected = await spotifyPlayerService.connect(
+        effectiveClientId,
+        audioController.getState().volume,
+        {
+          targetMode: currentSettings.spotifyTargetMode,
+          preferredDeviceId: currentSettings.spotifyPreferredDeviceId,
+          preferredDeviceName: currentSettings.spotifyPreferredDeviceName,
+        },
       );
-      setBannerMessage(
-        spotifyPlayerService.getLastError() ||
-          'Ingen aktiv Spotify-spelare hittades. Öppna Spotify-appen på datorn eller mobilen (eller aktivera Widevine DRM i webbläsaren) och klicka på Återanslut Spotify.',
-      );
-    }
+      if (!connected) {
+        audioController.setSimulatedMode(
+          'Ingen aktiv Spotify-spelare – Simulerat Läge',
+        );
+        setBannerMessage(
+          spotifyPlayerService.getLastError() ||
+            'Ingen aktiv Spotify-spelare hittades. Öppna Spotify-appen på datorn eller mobilen (eller aktivera Widevine DRM i webbläsaren) och klicka på Återanslut Spotify.',
+        );
+      }
+    })().finally(() => {
+      if (reconnectInFlightRef.current === run) {
+        reconnectInFlightRef.current = null;
+      }
+    });
+
+    reconnectInFlightRef.current = run;
+    return run;
   }, []);
+
+  const handleReconnectSpotify = useCallback(async () => {
+    if (reconnectInFlightRef.current) {
+      return reconnectInFlightRef.current;
+    }
+    const currentSettings = useAppStore.getState().settings;
+    const effectiveClientId =
+      currentSettings.spotifyClientId.trim() || DEFAULT_SPOTIFY_CLIENT_ID;
+    const token = await getValidSpotifyAccessToken(effectiveClientId);
+    if (!token) {
+      setIsSpotifyAuthenticated(false);
+      audioController.setSimulatedMode('Spotify-session utgången – logga in igen');
+      try {
+        await startSpotifyAuth(
+          effectiveClientId,
+          currentSettings.spotifyRedirectUri,
+        );
+      } catch (err: unknown) {
+        setBannerMessage(
+          err instanceof Error
+            ? err.message
+            : 'Spotify-sessionen har löpt ut. Klicka på Anslut Spotify för att logga in igen.',
+        );
+      }
+      return;
+    }
+    await connectSpotifySdk();
+  }, [connectSpotifySdk]);
 
   useEffect(() => {
     let active = true;
@@ -106,6 +156,48 @@ export function App() {
 
   useEffect(() => {
     const unsubscribe = audioController.subscribe(setAudioState);
+    const unsubscribeAuth = subscribeSpotifyAuth((auth) => {
+      if (auth) {
+        setIsSpotifyAuthenticated(true);
+      } else {
+        setIsSpotifyAuthenticated(false);
+        spotifyPlayerService.disconnect();
+        audioController.setSimulatedMode('Spotify-session utgången – logga in igen');
+        setBannerMessage(
+          'Spotify-sessionen har löpt ut. Klicka på Anslut Spotify för att logga in igen.',
+        );
+      }
+    });
+
+    const handleResumeRecovery = () => {
+      const currentSettings = useAppStore.getState().settings;
+      const effectiveClientId =
+        currentSettings.spotifyClientId.trim() || DEFAULT_SPOTIFY_CLIENT_ID;
+      void ensureFreshSpotifyTokenOnResume(effectiveClientId).then(
+        (freshAuth) => {
+          if (
+            freshAuth &&
+            audioController.getState().mode === 'simulated' &&
+            !spotifyPlayerService.isReady()
+          ) {
+            void connectSpotifySdk();
+          }
+        },
+      );
+    };
+
+    const handleVisibilityChange = () => {
+      if (document.visibilityState === 'visible') {
+        handleResumeRecovery();
+      }
+    };
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('online', handleResumeRecovery);
+    }
+    if (typeof document !== 'undefined') {
+      document.addEventListener('visibilitychange', handleVisibilityChange);
+    }
 
     spotifyPlayerService.setCallbacks({
       onReady: (deviceId, deviceName) => {
@@ -180,6 +272,13 @@ export function App() {
 
     return () => {
       unsubscribe();
+      unsubscribeAuth();
+      if (typeof window !== 'undefined') {
+        window.removeEventListener('online', handleResumeRecovery);
+      }
+      if (typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', handleVisibilityChange);
+      }
     };
   }, [connectSpotifySdk]);
 
@@ -269,16 +368,11 @@ export function App() {
   }, [settings.duckVolume]);
 
   const handleConnectSpotify = useCallback(() => {
-    if (!settings.spotifyClientId.trim()) {
-      setMode('setup');
-      setBannerMessage(
-        'Ange ditt Spotify Client ID under "Spotify, Inställningar & Backup" innan du ansluter.',
-      );
-      return;
-    }
+    const effectiveClientId =
+      settings.spotifyClientId.trim() || DEFAULT_SPOTIFY_CLIENT_ID;
 
     void startSpotifyLogin(
-      settings.spotifyClientId,
+      effectiveClientId,
       settings.spotifyRedirectUri,
     ).catch((err: unknown) => {
       setBannerMessage(
@@ -368,7 +462,9 @@ export function App() {
         onChangeMode={setMode}
         audioState={audioState}
         isSpotifyAuthenticated={isSpotifyAuthenticated}
-        hasSpotifyClientId={Boolean(settings.spotifyClientId.trim())}
+        hasSpotifyClientId={Boolean(
+          settings.spotifyClientId.trim() || DEFAULT_SPOTIFY_CLIENT_ID,
+        )}
         duckVolume={settings.duckVolume}
         keyBindings={settings.keyBindings}
         matchProfiles={matchProfiles}
@@ -377,7 +473,7 @@ export function App() {
           activateMatchProfile(profileId, { loadTeams: false })
         }
         onConnectSpotify={handleConnectSpotify}
-        onReconnectSpotify={() => void connectSpotifySdk()}
+        onReconnectSpotify={() => void handleReconnectSpotify()}
         onLogoutSpotify={handleLogoutSpotify}
         onVolumeChange={(vol) => void audioController.setVolumeImmediate(vol)}
         onFadeOut={handleFadeOut}
@@ -433,7 +529,7 @@ export function App() {
           <SetupView
             onPreviewTrack={handlePreviewTrack}
             onStopAudio={handleHardStop}
-            onReconnectSpotify={() => void connectSpotifySdk()}
+            onReconnectSpotify={() => void handleReconnectSpotify()}
           />
         )}
       </main>

@@ -5700,6 +5700,174 @@ console.log(JSON.stringify({
                 raise AssertionError(f"{modal_name} missing required DSP badge token: {token!r}")
 
 
+def check_spotify_device_selector_connect() -> None:
+    """Oracle 29: Verify DEFAULT_SETTINGS, JSON round-trip, SpotifyPlayerService.connect({ targetMode: 'connect' }) without SDK, and SetupView UI."""
+    script = """
+import { DEFAULT_SETTINGS } from './src/data/defaults.ts';
+import {
+  SPOTIFY_AUTH_STORAGE_KEY,
+  SPOTIFY_SCOPES,
+  clearProactiveRefreshTimer,
+  logoutSpotify,
+} from './src/services/spotifyAuth.ts';
+import { SpotifyPlayerService } from './src/services/spotifyPlayer.ts';
+import { useAppStore } from './src/store/useAppStore.ts';
+
+const originalWindow = globalThis.window;
+const originalFetch = globalThis.fetch;
+
+const storageMap = new Map();
+const mockLocalStorage = {
+  getItem: (key) => (storageMap.has(key) ? storageMap.get(key) : null),
+  setItem: (key, value) => {
+    storageMap.set(key, String(value));
+  },
+  removeItem: (key) => {
+    storageMap.delete(key);
+  },
+  clear: () => {
+    storageMap.clear();
+  },
+  key: (index) => Array.from(storageMap.keys())[index] ?? null,
+  get length() {
+    return storageMap.size;
+  },
+};
+
+globalThis.window = { localStorage: mockLocalStorage };
+mockLocalStorage.setItem(
+  SPOTIFY_AUTH_STORAGE_KEY,
+  JSON.stringify({
+    accessToken: 'oracle-29-token',
+    refreshToken: 'oracle-29-refresh',
+    expiresAt: Date.now() + 3600_000,
+    tokenType: 'Bearer',
+    scope: SPOTIFY_SCOPES,
+    clientId: 'oracle-client-id',
+  }),
+);
+
+let devicesFetchCount = 0;
+globalThis.fetch = async (url, init = {}) => {
+  const urlStr = String(url);
+  const method = (init.method || 'GET').toUpperCase();
+  if (urlStr === 'https://api.spotify.com/v1/me/player/devices' && method === 'GET') {
+    devicesFetchCount += 1;
+    return new Response(
+      JSON.stringify({
+        devices: [
+          {
+            id: 'other-phone-1',
+            name: 'Phone',
+            is_active: true,
+            is_restricted: false,
+            type: 'Smartphone',
+          },
+          {
+            id: 'arena-pc-1',
+            name: 'Arena PC',
+            is_active: false,
+            is_restricted: false,
+            type: 'Computer',
+          },
+        ],
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  }
+  return new Response(JSON.stringify({ error: 'unexpected fetch' }), { status: 500 });
+};
+
+try {
+  useAppStore.getState().resetToDefaults();
+  useAppStore.getState().updateSettings({
+    spotifyTargetMode: 'connect',
+    spotifyPreferredDeviceId: 'arena-pc-1',
+    spotifyPreferredDeviceName: 'Arena PC',
+  });
+  const exportedJson = useAppStore.getState().exportConfigJson();
+  useAppStore.getState().resetToDefaults();
+  const imported = useAppStore.getState().importConfigJson(exportedJson);
+  const afterImport = useAppStore.getState().settings;
+
+  const player = new SpotifyPlayerService();
+  const connected = await player.connect('oracle-client-id', 0.8, {
+    targetMode: 'connect',
+    preferredDeviceId: 'arena-pc-1',
+    preferredDeviceName: 'Arena PC',
+  });
+  const status = {
+    ready: player.isReady(),
+    transport: player.getTransportMode(),
+    deviceId: player.getDeviceId(),
+    deviceName: player.getDeviceName(),
+  };
+  player.disconnect();
+
+  console.log(JSON.stringify({
+    defaultFields: {
+      spotifyTargetMode: DEFAULT_SETTINGS.spotifyTargetMode,
+      spotifyPreferredDeviceId: DEFAULT_SETTINGS.spotifyPreferredDeviceId,
+      spotifyPreferredDeviceName: DEFAULT_SETTINGS.spotifyPreferredDeviceName,
+    },
+    importedSettings: {
+      spotifyTargetMode: imported.settings.spotifyTargetMode,
+      spotifyPreferredDeviceId: imported.settings.spotifyPreferredDeviceId,
+      spotifyPreferredDeviceName: imported.settings.spotifyPreferredDeviceName,
+    },
+    roundTrip: {
+      spotifyTargetMode: afterImport.spotifyTargetMode,
+      spotifyPreferredDeviceId: afterImport.spotifyPreferredDeviceId,
+      spotifyPreferredDeviceName: afterImport.spotifyPreferredDeviceName,
+    },
+    connected,
+    devicesFetchCount,
+    status,
+  }));
+} finally {
+  clearProactiveRefreshTimer();
+  logoutSpotify();
+  globalThis.fetch = originalFetch;
+  if (originalWindow === undefined) {
+    delete globalThis.window;
+  } else {
+    globalThis.window = originalWindow;
+  }
+}
+"""
+    res = run_ts_script(script)
+    if res["defaultFields"] != {
+        "spotifyTargetMode": "auto",
+        "spotifyPreferredDeviceId": "",
+        "spotifyPreferredDeviceName": "",
+    }:
+        raise AssertionError(f"Unexpected DEFAULT_SETTINGS Spotify device fields: {res['defaultFields']!r}")
+    expected_custom = {
+        "spotifyTargetMode": "connect",
+        "spotifyPreferredDeviceId": "arena-pc-1",
+        "spotifyPreferredDeviceName": "Arena PC",
+    }
+    if res["importedSettings"] != expected_custom or res["roundTrip"] != expected_custom:
+        raise AssertionError(f"JSON round-trip did not preserve Spotify device fields: {res['roundTrip']!r}")
+    if not res["connected"] or res["devicesFetchCount"] < 1:
+        raise AssertionError(f"SpotifyPlayerService.connect({{ targetMode: 'connect' }}) failed: {res!r}")
+    st = res["status"]
+    if not st["ready"] or st["transport"] != "connect" or st["deviceId"] != "arena-pc-1" or st["deviceName"] != "Arena PC":
+        raise AssertionError(f"SpotifyPlayerService status did not lock onto preferred Connect device: {st!r}")
+
+    setup_src = (PROJECT_ROOT / "src" / "components" / "SetupView.tsx").read_text(encoding="utf-8")
+    for token in (
+        "Uppspelningsenhet (Spotify Connect / Webbläsare)",
+        "Hämta mina Spotify-enheter",
+        "spotifyTargetMode",
+        "spotifyPreferredDeviceId",
+        "spotifyPreferredDeviceName",
+        "handleSelectConnectDevice",
+    ):
+        if token not in setup_src:
+            raise AssertionError(f"SetupView.tsx missing required Spotify Device Selector token: {token!r}")
+
+
 def main() -> int:
     checks = [
         ("1. Production build & dist/ artifacts", check_production_build),
@@ -5730,6 +5898,7 @@ def main() -> int:
         ("26. Offline Piper CLI synthesis for sv_SE-alma-medium with VITS prosody flags (RIFF/WAVE > 10KB)", check_piper_cli_alma_and_vits_prosody),
         ("27. TtsService Arena prosody formatting, VITS POST params & DSP option forwarding", check_tts_service_prosody_and_dsp_coordination),
         ("28. Arena Speaker DSP/prosody/Alma schema/profile/JSON round-trip & static UI/Vite wiring", check_tts_dsp_prosody_roundtrip_and_static_wiring),
+        ("29. Spotify Device Selector (DEFAULT_SETTINGS, JSON round-trip, Connect-only connect(), SetupView UI)", check_spotify_device_selector_connect),
     ]
 
     for label, fn in checks:

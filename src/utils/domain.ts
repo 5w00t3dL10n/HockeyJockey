@@ -23,6 +23,7 @@ import type {
   SavedRoster,
   SoundboardGroup,
   SoundPad,
+  SpotifyDeviceTargetMode,
   Team,
   TrackCue,
   TrackSourceType,
@@ -78,6 +79,12 @@ export function isValidTtsAudioProfile(
     typeof value === 'string' &&
     (TTS_AUDIO_PROFILES as readonly string[]).includes(value)
   );
+}
+
+export function isValidSpotifyTargetMode(
+  val: unknown,
+): val is SpotifyDeviceTargetMode {
+  return val === 'auto' || val === 'sdk' || val === 'connect';
 }
 
 export function getPiperVoiceShortLabel(voiceId: PiperVoiceId): string {
@@ -2205,6 +2212,18 @@ function sanitizeSettings(
     typeof fallback.ttsPreChimeEnabled === 'boolean'
       ? fallback.ttsPreChimeEnabled
       : DEFAULT_SETTINGS.ttsPreChimeEnabled;
+  const fallbackSpotifyTargetMode: SpotifyDeviceTargetMode =
+    isValidSpotifyTargetMode(fallback.spotifyTargetMode)
+      ? fallback.spotifyTargetMode
+      : DEFAULT_SETTINGS.spotifyTargetMode;
+  const fallbackSpotifyPreferredDeviceId =
+    typeof fallback.spotifyPreferredDeviceId === 'string'
+      ? fallback.spotifyPreferredDeviceId.trim()
+      : DEFAULT_SETTINGS.spotifyPreferredDeviceId;
+  const fallbackSpotifyPreferredDeviceName =
+    typeof fallback.spotifyPreferredDeviceName === 'string'
+      ? fallback.spotifyPreferredDeviceName.trim()
+      : DEFAULT_SETTINGS.spotifyPreferredDeviceName;
 
   if (!isPlainObject(rawSettings)) {
     return {
@@ -2226,6 +2245,9 @@ function sanitizeSettings(
       ttsArenaReverbMix: fallbackTtsArenaReverbMix,
       ttsPreChimeEnabled: fallbackTtsPreChimeEnabled,
       spotifyClientId: defaultClientId,
+      spotifyTargetMode: fallbackSpotifyTargetMode,
+      spotifyPreferredDeviceId: fallbackSpotifyPreferredDeviceId,
+      spotifyPreferredDeviceName: fallbackSpotifyPreferredDeviceName,
       keyBindings: sanitizeKeyBindings(
         undefined,
         fallback.keyBindings,
@@ -2370,6 +2392,23 @@ function sanitizeSettings(
       rawSettings.spotifyRedirectUri.trim()
         ? rawSettings.spotifyRedirectUri.trim()
         : fallback.spotifyRedirectUri,
+    spotifyTargetMode:
+      rawSettings.spotifyTargetMode === undefined
+        ? fallbackSpotifyTargetMode
+        : isValidSpotifyTargetMode(rawSettings.spotifyTargetMode)
+          ? rawSettings.spotifyTargetMode
+          : typeof rawSettings.spotifyTargetMode === 'string' &&
+              isValidSpotifyTargetMode(rawSettings.spotifyTargetMode.trim())
+            ? (rawSettings.spotifyTargetMode.trim() as SpotifyDeviceTargetMode)
+            : DEFAULT_SETTINGS.spotifyTargetMode,
+    spotifyPreferredDeviceId:
+      typeof rawSettings.spotifyPreferredDeviceId === 'string'
+        ? rawSettings.spotifyPreferredDeviceId.trim()
+        : fallbackSpotifyPreferredDeviceId,
+    spotifyPreferredDeviceName:
+      typeof rawSettings.spotifyPreferredDeviceName === 'string'
+        ? rawSettings.spotifyPreferredDeviceName.trim()
+        : fallbackSpotifyPreferredDeviceName,
     keyBindings: sanitizeKeyBindings(
       rawSettings.keyBindings,
       fallback.keyBindings,

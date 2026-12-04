@@ -61,7 +61,8 @@ export function App() {
   const oauthHandledRef = useRef(false);
 
   const connectSpotifySdk = useCallback(async () => {
-    const clientId = useAppStore.getState().settings.spotifyClientId;
+    const currentSettings = useAppStore.getState().settings;
+    const clientId = currentSettings.spotifyClientId;
     const token = await getValidSpotifyAccessToken(clientId);
     if (!token) {
       setIsSpotifyAuthenticated(false);
@@ -73,6 +74,11 @@ export function App() {
     const connected = await spotifyPlayerService.connect(
       clientId,
       audioController.getState().volume,
+      {
+        targetMode: currentSettings.spotifyTargetMode,
+        preferredDeviceId: currentSettings.spotifyPreferredDeviceId,
+        preferredDeviceName: currentSettings.spotifyPreferredDeviceName,
+      },
     );
     if (!connected) {
       audioController.setSimulatedMode(
@@ -427,6 +433,7 @@ export function App() {
           <SetupView
             onPreviewTrack={handlePreviewTrack}
             onStopAudio={handleHardStop}
+            onReconnectSpotify={() => void connectSpotifySdk()}
           />
         )}
       </main>

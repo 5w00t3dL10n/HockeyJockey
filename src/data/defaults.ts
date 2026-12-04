@@ -429,6 +429,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ttsPreChimeEnabled: false,
   spotifyClientId: DEFAULT_SPOTIFY_CLIENT_ID,
   spotifyRedirectUri: 'http://127.0.0.1:5173/callback',
+  spotifyTargetMode: 'auto',
+  spotifyPreferredDeviceId: '',
+  spotifyPreferredDeviceName: '',
   keyBindings: {
     actions: { ...DEFAULT_KEY_BINDINGS.actions },
     pads: { ...DEFAULT_KEY_BINDINGS.pads },

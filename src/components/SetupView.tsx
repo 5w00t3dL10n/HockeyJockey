@@ -37,6 +37,7 @@ import {
   type EmbeddedMediaItem,
 } from '../services/localAudioStorage.ts';
 import { fetchSpotifyTrackMetadata } from '../services/spotifyMetadata.ts';
+import { listAvailableDevices } from '../services/spotifyPlayer.ts';
 import {
   ttsService,
   type TtsServiceState,
@@ -51,6 +52,8 @@ import type {
   SavedRoster,
   SoundboardGroup,
   SoundPad,
+  SpotifyConnectDevice,
+  SpotifyDeviceTargetMode,
   Team,
   TrackCue,
   TtsAudioProfile,
@@ -72,6 +75,7 @@ type SetupTab = 'roster' | 'profiles' | 'soundboard' | 'settings';
 interface SetupViewProps {
   onPreviewTrack: (track: TrackCue, volume: number) => void;
   onStopAudio: () => void;
+  onReconnectSpotify?: () => void;
 }
 
 interface TeamRosterEditorProps {
@@ -3359,7 +3363,11 @@ function TtsSettingsSection() {
   );
 }
 
-export function SetupView({ onPreviewTrack, onStopAudio }: SetupViewProps) {
+export function SetupView({
+  onPreviewTrack,
+  onStopAudio,
+  onReconnectSpotify,
+}: SetupViewProps) {
   const [activeTab, setActiveTab] = useState<SetupTab>('roster');
 
   const teams = useAppStore((s) => s.teams);
@@ -3396,6 +3404,45 @@ export function SetupView({ onPreviewTrack, onStopAudio }: SetupViewProps) {
     type: 'success' | 'error';
     message: string;
   } | null>(null);
+  const [availableDevices, setAvailableDevices] = useState<
+    SpotifyConnectDevice[]
+  >([]);
+  const [isLoadingDevices, setIsLoadingDevices] = useState(false);
+  const [deviceFetchMessage, setDeviceFetchMessage] = useState<string | null>(
+    null,
+  );
+
+  const handleFetchSpotifyDevices = async () => {
+    setIsLoadingDevices(true);
+    setDeviceFetchMessage(null);
+    try {
+      const devices = await listAvailableDevices(settings.spotifyClientId);
+      setAvailableDevices(devices);
+      if (devices.length === 0) {
+        setDeviceFetchMessage(
+          'Inga aktiva Spotify-enheter hittades. Öppna Spotify-appen på önskad enhet och försök igen.',
+        );
+      }
+    } catch {
+      setDeviceFetchMessage('Kunde inte hämta Spotify-enheter.');
+    } finally {
+      setIsLoadingDevices(false);
+    }
+  };
+
+  const handleSelectTargetMode = (targetMode: SpotifyDeviceTargetMode) => {
+    updateSettings({ spotifyTargetMode: targetMode });
+    onReconnectSpotify?.();
+  };
+
+  const handleSelectConnectDevice = (device: SpotifyConnectDevice) => {
+    updateSettings({
+      spotifyTargetMode: 'connect',
+      spotifyPreferredDeviceId: device.id,
+      spotifyPreferredDeviceName: device.name,
+    });
+    onReconnectSpotify?.();
+  };
   const [pasteJson, setPasteJson] = useState('');
   const [confirmReset, setConfirmReset] = useState(false);
 
@@ -3667,6 +3714,142 @@ export function SetupView({ onPreviewTrack, onStopAudio }: SetupViewProps) {
                   </code>
                   ).
                 </p>
+              </div>
+
+              {/* Spotify Device Selector */}
+              <div className="rounded-xl border border-slate-800 bg-slate-950/80 p-3.5 space-y-3">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div>
+                    <div className="text-sm font-bold text-white">
+                      Uppspelningsenhet (Spotify Connect / Webbläsare)
+                    </div>
+                    <p className="text-xs text-slate-400">
+                      Välj om musiken ska spelas i webbläsaren eller via en lokal Spotify-app.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => void handleFetchSpotifyDevices()}
+                    disabled={isLoadingDevices}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-1.5 text-xs font-bold text-slate-200 hover:bg-slate-800 disabled:opacity-50 cursor-pointer"
+                  >
+                    {isLoadingDevices ? (
+                      <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                    ) : (
+                      <RefreshCw className="h-3.5 w-3.5" />
+                    )}
+                    Hämta mina Spotify-enheter
+                  </button>
+                </div>
+
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                  {(
+                    [
+                      {
+                        mode: 'auto',
+                        label: 'Auto',
+                        desc: 'Webbläsare + Connect-fallback',
+                      },
+                      {
+                        mode: 'sdk',
+                        label: 'Webbläsare (SDK)',
+                        desc: 'Endast Hockey DJ Booth',
+                      },
+                      {
+                        mode: 'connect',
+                        label: 'Spotify Connect',
+                        desc: 'Lås till vald dator/enhet',
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const active = settings.spotifyTargetMode === item.mode;
+                    return (
+                      <button
+                        key={item.mode}
+                        type="button"
+                        onClick={() => handleSelectTargetMode(item.mode)}
+                        className={`rounded-lg border px-3 py-2 text-left transition-colors cursor-pointer ${
+                          active
+                            ? 'border-blue-500 bg-blue-950/50 text-white'
+                            : 'border-slate-800 bg-slate-900/70 text-slate-300 hover:border-slate-700'
+                        }`}
+                      >
+                        <div className="text-xs font-bold">{item.label}</div>
+                        <div className="text-[11px] text-slate-400">
+                          {item.desc}
+                        </div>
+                      </button>
+                    );
+                  })}
+                </div>
+
+                {(settings.spotifyPreferredDeviceId ||
+                  settings.spotifyPreferredDeviceName) && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/60 px-3 py-2 text-xs">
+                    <span className="text-slate-300">
+                      Vald enhet:{' '}
+                      <strong className="text-emerald-300">
+                        {settings.spotifyPreferredDeviceName ||
+                          settings.spotifyPreferredDeviceId}
+                      </strong>
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        updateSettings({
+                          spotifyPreferredDeviceId: '',
+                          spotifyPreferredDeviceName: '',
+                        });
+                        onReconnectSpotify?.();
+                      }}
+                      className="text-xs font-semibold text-slate-400 hover:text-white cursor-pointer"
+                    >
+                      Rensa val
+                    </button>
+                  </div>
+                )}
+
+                {deviceFetchMessage && (
+                  <p className="text-xs text-amber-300">{deviceFetchMessage}</p>
+                )}
+
+                {availableDevices.length > 0 && (
+                  <div className="space-y-1.5">
+                    {availableDevices.map((device) => {
+                      const isSelected =
+                        settings.spotifyPreferredDeviceId === device.id;
+                      return (
+                        <button
+                          key={device.id}
+                          type="button"
+                          onClick={() => handleSelectConnectDevice(device)}
+                          className={`flex w-full items-center justify-between rounded-lg border px-3 py-2 text-left text-xs transition-colors cursor-pointer ${
+                            isSelected
+                              ? 'border-emerald-500 bg-emerald-950/40 text-white'
+                              : 'border-slate-800 bg-slate-900/60 text-slate-200 hover:border-slate-700'
+                          }`}
+                        >
+                          <div>
+                            <span className="font-bold">{device.name}</span>
+                            <span className="ml-2 text-slate-400">
+                              ({device.type})
+                            </span>
+                          </div>
+                          <div className="flex items-center gap-2">
+                            {device.isActive && (
+                              <span className="rounded bg-emerald-500/20 px-1.5 py-0.5 text-[10px] font-bold text-emerald-300">
+                                Aktiv
+                              </span>
+                            )}
+                            {isSelected && (
+                              <CheckCircle2 className="h-3.5 w-3.5 text-emerald-400" />
+                            )}
+                          </div>
+                        </button>
+                      );
+                    })}
+                  </div>
+                )}
               </div>
 
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">

@@ -125,6 +125,15 @@ export interface TtsStatusResponse {
   voices: TtsVoiceStatus[];
 }
 
+export type SpotifyDeviceTargetMode = 'auto' | 'sdk' | 'connect';
+
+export interface SpotifyConnectDevice {
+  id: string;
+  name: string;
+  type: string;
+  isActive: boolean;
+}
+
 export interface AppSettings {
   duckVolume: number; // T.ex. 0.2
   fadeOutDurationMs: number; // T.ex. 600
@@ -146,6 +155,9 @@ export interface AppSettings {
   ttsPreChimeEnabled: boolean;
   spotifyClientId: string;
   spotifyRedirectUri: string;
+  spotifyTargetMode: SpotifyDeviceTargetMode;
+  spotifyPreferredDeviceId: string;
+  spotifyPreferredDeviceName: string;
   keyBindings: KeyBindings;
   soundboardGroups: SoundboardGroup[];
   scriptTemplates: {

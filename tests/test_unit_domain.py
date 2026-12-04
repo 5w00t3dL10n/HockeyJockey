@@ -4029,6 +4029,74 @@ console.log(JSON.stringify({
         self.assertEqual(dsp["boothAlma"]["highpassHz"], 125)
         self.assertEqual(dsp["boothLisa"]["highpassHz"], 125)
 
+    def test_34_spotify_target_mode_sanitize(self) -> None:
+        """Verify isValidSpotifyTargetMode and backwards-compatible sanitizeSettings via sanitizeMatchConfig."""
+        script = """
+import {
+  isValidSpotifyTargetMode,
+  sanitizeMatchConfig,
+} from './src/utils/domain.ts';
+
+const legacy = sanitizeMatchConfig({ settings: { masterVolume: 0.7 } });
+const invalid = sanitizeMatchConfig({
+  settings: {
+    spotifyTargetMode: 'bluetooth',
+    spotifyPreferredDeviceId: 123,
+    spotifyPreferredDeviceName: null,
+  },
+});
+const validTrimmed = sanitizeMatchConfig({
+  settings: {
+    spotifyTargetMode: ' connect ',
+    spotifyPreferredDeviceId: ' dev-arena-01 ',
+    spotifyPreferredDeviceName: ' Arena Booth PC ',
+  },
+});
+
+console.log(JSON.stringify({
+  validModes: {
+    auto: isValidSpotifyTargetMode('auto'),
+    sdk: isValidSpotifyTargetMode('sdk'),
+    connect: isValidSpotifyTargetMode('connect'),
+    upper: isValidSpotifyTargetMode('CONNECT'),
+    empty: isValidSpotifyTargetMode(''),
+    bad: isValidSpotifyTargetMode('bluetooth'),
+    num: isValidSpotifyTargetMode(123),
+    nil: isValidSpotifyTargetMode(null),
+  },
+  legacy: {
+    mode: legacy.settings.spotifyTargetMode,
+    id: legacy.settings.spotifyPreferredDeviceId,
+    name: legacy.settings.spotifyPreferredDeviceName,
+  },
+  invalid: {
+    mode: invalid.settings.spotifyTargetMode,
+    id: invalid.settings.spotifyPreferredDeviceId,
+    name: invalid.settings.spotifyPreferredDeviceName,
+  },
+  validTrimmed: {
+    mode: validTrimmed.settings.spotifyTargetMode,
+    id: validTrimmed.settings.spotifyPreferredDeviceId,
+    name: validTrimmed.settings.spotifyPreferredDeviceName,
+  },
+}));
+"""
+        res = run_ts_script(script)
+
+        vm = res["validModes"]
+        self.assertTrue(vm["auto"])
+        self.assertTrue(vm["sdk"])
+        self.assertTrue(vm["connect"])
+        for bad_key in ("upper", "empty", "bad", "num", "nil"):
+            self.assertFalse(vm[bad_key], bad_key)
+
+        self.assertEqual(res["legacy"], {"mode": "auto", "id": "", "name": ""})
+        self.assertEqual(res["invalid"], {"mode": "auto", "id": "", "name": ""})
+        self.assertEqual(
+            res["validTrimmed"],
+            {"mode": "connect", "id": "dev-arena-01", "name": "Arena Booth PC"},
+        )
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

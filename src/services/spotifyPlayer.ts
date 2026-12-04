@@ -1,4 +1,8 @@
 import { DEFAULT_SPOTIFY_CLIENT_ID } from '../data/defaults.ts';
+import type {
+  SpotifyConnectDevice,
+  SpotifyDeviceTargetMode,
+} from '../types/models.ts';
 import {
   getValidSpotifyAccessToken,
   refreshSpotifyToken,
@@ -13,6 +17,12 @@ const NO_ACTIVE_DEVICE_ERROR =
   'Ingen aktiv Spotify-spelare hittades. Öppna Spotify-appen på datorn eller mobilen (eller aktivera Widevine DRM i webbläsaren) och klicka på Återanslut Spotify.';
 
 export type SpotifyTransportMode = 'sdk' | 'connect';
+
+export interface SpotifyConnectTargetOptions {
+  targetMode?: SpotifyDeviceTargetMode;
+  preferredDeviceId?: string;
+  preferredDeviceName?: string;
+}
 
 export interface SpotifyWebPlaybackTrack {
   uri: string;
@@ -102,6 +112,15 @@ export class SpotifyPlayerService {
   private lastConnectVolumeSentAt = 0;
   private pendingConnectVolume: number | null = null;
   private connectVolumeTimer: ReturnType<typeof setTimeout> | null = null;
+  private targetOptions: {
+    targetMode: SpotifyDeviceTargetMode;
+    preferredDeviceId: string;
+    preferredDeviceName: string;
+  } = {
+    targetMode: 'auto',
+    preferredDeviceId: '',
+    preferredDeviceName: '',
+  };
 
   public setCallbacks(callbacks: SpotifyPlayerCallbacks): void {
     this.callbacks = callbacks;
@@ -201,13 +220,13 @@ export class SpotifyPlayerService {
     return this.sdkLoadPromise;
   }
 
-  public async discoverConnectDevice(
+  public async listAvailableDevices(
     clientId?: string,
-  ): Promise<{ id: string; name: string } | null> {
+  ): Promise<SpotifyConnectDevice[]> {
     const effectiveClientId = this.resolveClientId(clientId);
     let token = await getValidSpotifyAccessToken(effectiveClientId);
     if (!token) {
-      return null;
+      return [];
     }
 
     try {
@@ -221,7 +240,7 @@ export class SpotifyPlayerService {
       if (response.status === 401) {
         const refreshed = await refreshSpotifyToken(effectiveClientId);
         if (!refreshed?.accessToken) {
-          return null;
+          return [];
         }
         token = refreshed.accessToken;
         response = await fetch('https://api.spotify.com/v1/me/player/devices', {
@@ -233,61 +252,103 @@ export class SpotifyPlayerService {
       }
 
       if (!response.ok) {
-        return null;
+        return [];
       }
 
       const data = (await response.json()) as SpotifyDevicesApiResponse;
       const devices = Array.isArray(data.devices) ? data.devices : [];
-      const available = devices.filter(
-        (d): d is SpotifyConnectDeviceRaw & { id: string } =>
-          !d.is_restricted && typeof d.id === 'string' && d.id.length > 0,
-      );
-
-      if (available.length === 0) {
-        return null;
-      }
-
-      const chosen =
-        available.find((d) => d.is_active === true) ??
-        available.find((d) => d.name === SPOTIFY_PLAYER_NAME) ??
-        available[0];
-
-      const chosenName =
-        typeof chosen.name === 'string' && chosen.name.trim()
-          ? chosen.name.trim()
-          : SPOTIFY_PLAYER_NAME;
-
-      this.transportMode = 'connect';
-      this.deviceId = chosen.id;
-      this.deviceName = chosenName;
-      this.ready = true;
-      this.lastError = null;
-      this.callbacks.onReady?.(chosen.id, chosenName);
-
-      return { id: chosen.id, name: chosenName };
+      return devices
+        .filter(
+          (d): d is SpotifyConnectDeviceRaw & { id: string } =>
+            !d.is_restricted && typeof d.id === 'string' && d.id.length > 0,
+        )
+        .map((d) => ({
+          id: d.id,
+          name:
+            typeof d.name === 'string' && d.name.trim()
+              ? d.name.trim()
+              : SPOTIFY_PLAYER_NAME,
+          type:
+            typeof d.type === 'string' && d.type.trim()
+              ? d.type.trim()
+              : 'Unknown',
+          isActive: d.is_active === true,
+        }));
     } catch {
+      return [];
+    }
+  }
+
+  public async discoverConnectDevice(
+    clientId?: string,
+    options?: SpotifyConnectTargetOptions,
+  ): Promise<{ id: string; name: string } | null> {
+    const available = await this.listAvailableDevices(clientId);
+    if (available.length === 0) {
       return null;
     }
+
+    const preferredDeviceId = (
+      options?.preferredDeviceId ?? this.targetOptions.preferredDeviceId
+    ).trim();
+    const preferredDeviceName = (
+      options?.preferredDeviceName ?? this.targetOptions.preferredDeviceName
+    ).trim();
+    const preferredDeviceNameLower = preferredDeviceName.toLowerCase();
+
+    const chosen =
+      (preferredDeviceId
+        ? available.find((d) => d.id === preferredDeviceId)
+        : undefined) ??
+      (preferredDeviceName
+        ? available.find(
+            (d) => d.name.toLowerCase() === preferredDeviceNameLower,
+          )
+        : undefined) ??
+      available.find((d) => d.isActive && d.name !== SPOTIFY_PLAYER_NAME) ??
+      available.find((d) => d.isActive) ??
+      available[0];
+
+    this.transportMode = 'connect';
+    this.deviceId = chosen.id;
+    this.deviceName = chosen.name;
+    this.ready = true;
+    this.lastError = null;
+    this.callbacks.onReady?.(chosen.id, chosen.name);
+
+    return { id: chosen.id, name: chosen.name };
   }
 
   public async ensureReady(clientId?: string): Promise<boolean> {
     if (this.isReady()) {
       return true;
     }
+    if (this.targetOptions.targetMode === 'sdk') {
+      return false;
+    }
     const effectiveClientId = this.resolveClientId(clientId);
     const token = await getValidSpotifyAccessToken(effectiveClientId);
     if (!token) {
       return false;
     }
-    const device = await this.discoverConnectDevice(effectiveClientId);
+    const device = await this.discoverConnectDevice(
+      effectiveClientId,
+      this.targetOptions,
+    );
     return device !== null;
   }
 
   public async connect(
     clientId?: string,
     initialVolume = 1.0,
+    options?: SpotifyConnectTargetOptions,
   ): Promise<boolean> {
     this.clientId = clientId?.trim() || DEFAULT_SPOTIFY_CLIENT_ID;
+    this.targetOptions = {
+      targetMode: options?.targetMode ?? 'auto',
+      preferredDeviceId: options?.preferredDeviceId?.trim() ?? '',
+      preferredDeviceName: options?.preferredDeviceName?.trim() ?? '',
+    };
 
     const token = await getValidSpotifyAccessToken(this.clientId);
     if (!token) {
@@ -296,8 +357,33 @@ export class SpotifyPlayerService {
       return false;
     }
 
+    if (this.targetOptions.targetMode === 'connect') {
+      this.disconnect();
+      const connectDevice = await this.discoverConnectDevice(
+        this.clientId,
+        this.targetOptions,
+      );
+      if (connectDevice) {
+        return true;
+      }
+      this.ready = false;
+      this.deviceId = null;
+      this.deviceName = null;
+      this.lastError = NO_ACTIVE_DEVICE_ERROR;
+      this.callbacks.onError?.(this.lastError);
+      return false;
+    }
+
     if (typeof window === 'undefined') {
-      const headlessDevice = await this.discoverConnectDevice(this.clientId);
+      if (this.targetOptions.targetMode === 'sdk') {
+        this.ready = false;
+        this.lastError = NO_ACTIVE_DEVICE_ERROR;
+        return false;
+      }
+      const headlessDevice = await this.discoverConnectDevice(
+        this.clientId,
+        this.targetOptions,
+      );
       if (headlessDevice) {
         return true;
       }
@@ -308,9 +394,14 @@ export class SpotifyPlayerService {
     try {
       await this.loadSdkScript();
     } catch {
-      const fallbackDevice = await this.discoverConnectDevice(this.clientId);
-      if (fallbackDevice) {
-        return true;
+      if (this.targetOptions.targetMode !== 'sdk') {
+        const fallbackDevice = await this.discoverConnectDevice(
+          this.clientId,
+          this.targetOptions,
+        );
+        if (fallbackDevice) {
+          return true;
+        }
       }
       this.ready = false;
       this.lastError = NO_ACTIVE_DEVICE_ERROR;
@@ -319,9 +410,14 @@ export class SpotifyPlayerService {
     }
 
     if (!window.Spotify?.Player) {
-      const fallbackDevice = await this.discoverConnectDevice(this.clientId);
-      if (fallbackDevice) {
-        return true;
+      if (this.targetOptions.targetMode !== 'sdk') {
+        const fallbackDevice = await this.discoverConnectDevice(
+          this.clientId,
+          this.targetOptions,
+        );
+        if (fallbackDevice) {
+          return true;
+        }
       }
       this.ready = false;
       this.lastError = NO_ACTIVE_DEVICE_ERROR;
@@ -387,15 +483,20 @@ export class SpotifyPlayerService {
             this.teardownSdkPlayer();
           }
 
-          const device = await this.discoverConnectDevice(this.clientId);
-          if (attemptId !== this.connectAttemptCounter) {
-            finish(false);
-            return false;
-          }
-          if (device) {
-            this.teardownSdkPlayer();
-            finish(true);
-            return true;
+          if (this.targetOptions.targetMode !== 'sdk') {
+            const device = await this.discoverConnectDevice(
+              this.clientId,
+              this.targetOptions,
+            );
+            if (attemptId !== this.connectAttemptCounter) {
+              finish(false);
+              return false;
+            }
+            if (device) {
+              this.teardownSdkPlayer();
+              finish(true);
+              return true;
+            }
           }
           if (this.ready && this.transportMode === 'sdk') {
             finish(true);
@@ -456,11 +557,17 @@ export class SpotifyPlayerService {
           this.deviceId = null;
           this.deviceName = null;
         }
-        void this.discoverConnectDevice(this.clientId).then((fallback) => {
-          if (attemptId === this.connectAttemptCounter && !fallback) {
-            this.callbacks.onNotReady?.(device_id);
-          }
-        });
+        if (this.targetOptions.targetMode === 'sdk') {
+          this.callbacks.onNotReady?.(device_id);
+          return;
+        }
+        void this.discoverConnectDevice(this.clientId, this.targetOptions).then(
+          (fallback) => {
+            if (attemptId === this.connectAttemptCounter && !fallback) {
+              this.callbacks.onNotReady?.(device_id);
+            }
+          },
+        );
       });
 
       player.addListener('player_state_changed', (state) => {
@@ -504,14 +611,19 @@ export class SpotifyPlayerService {
                   armReadyTimeout();
                   return;
                 }
-                const device = await this.discoverConnectDevice(this.clientId);
-                if (attemptId !== this.connectAttemptCounter) {
-                  return;
-                }
-                if (device) {
-                  this.teardownSdkPlayer();
-                  finish(true);
-                  return;
+                if (this.targetOptions.targetMode !== 'sdk') {
+                  const device = await this.discoverConnectDevice(
+                    this.clientId,
+                    this.targetOptions,
+                  );
+                  if (attemptId !== this.connectAttemptCounter) {
+                    return;
+                  }
+                  if (device) {
+                    this.teardownSdkPlayer();
+                    finish(true);
+                    return;
+                  }
                 }
               }
               this.lastError = `Spotify autentiseringsfel: ${message}`;
@@ -649,8 +761,11 @@ export class SpotifyPlayerService {
         // Fall through to Connect device rediscovery
       }
 
-      if (!retryDeviceId) {
-        const discovered = await this.discoverConnectDevice(effectiveClientId);
+      if (!retryDeviceId && this.targetOptions.targetMode !== 'sdk') {
+        const discovered = await this.discoverConnectDevice(
+          effectiveClientId,
+          this.targetOptions,
+        );
         if (discovered) {
           retryDeviceId = discovered.id;
         }
@@ -785,3 +900,9 @@ export class SpotifyPlayerService {
 }
 
 export const spotifyPlayerService = new SpotifyPlayerService();
+
+export function listAvailableDevices(
+  clientId?: string,
+): Promise<SpotifyConnectDevice[]> {
+  return spotifyPlayerService.listAvailableDevices(clientId);
+}
